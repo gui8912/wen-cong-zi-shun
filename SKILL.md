@@ -178,6 +178,8 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 
 快档：
 - `scripts/pdf_to_word.py`：端到端转换（快档唯一转换入口）
+- `scripts/table_grid.py`：有框表**以印刷框线定行列**，再让 OCR 行按中心点落格（表格模型靠文字基线猜边界，长格子必切错：丢首行、末行串格）
+- `scripts/deco_filter.py`：装饰层过滤（斜向水印 / 浅灰底纹 / 红章环形残字），只认渲染图的角度与墨色，不认模板
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核

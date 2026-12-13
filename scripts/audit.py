@@ -226,12 +226,17 @@ def main(argv=None):
         injections = scan_injection(list(dict.fromkeys(ocr_texts + paras)))
 
     # report
+    deco = audit.get("decorative") or {}
+    deco_total = sum(sum(int(v.get(k, 0) or 0) for k in ("rot", "pale", "seal"))
+                     for v in deco.values() if isinstance(v, dict))
     lines = [
         "# PDF→Word 交付前自检报告", "",
         f"- 输入 Word: `{docx}`",
         f"- 底稿: `{aj}`",
         f"- 页数: {page_count} | 正文段: {len(paras)} | 表格: {table_count} | 标题: {headings}",
-        f"- 低置信阈值: {args.min_score}", "",
+        f"- 低置信阈值: {args.min_score}",
+        (f"- 装饰层剔除: {deco_total} 处（斜向水印/浅灰底纹/红章残字，明细见下）"
+         if deco_total else "- 装饰层剔除: 0 处"), "",
     ]
     if not issues:
         lines += ["## 结论", "", "✅ 未发现明显问题。仍建议对复杂页面人工抽查。"]
@@ -241,6 +246,21 @@ def main(argv=None):
             lines += [f"### {title}", "", detail, ""]
         lines += ["---", "", "复核口径：对照原页渲染 PNG 逐行看；错字只按原图改，不臆改；",
                   "存疑项（错词/上标/残段/碎片/叠字/归属存疑）落清单，不口头带过。"]
+
+    if deco:
+        lines += ["", "## 装饰层剔除（不计入交付件）", "",
+                  "| 页 | 斜向水印 | 浅灰底纹 | 红章残字 | 样例 |", "|---|---|---|---|---|"]
+        for pg, v in sorted(deco.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(v, dict):
+                continue
+            ex = v.get("examples") or []
+            exs = "、".join("%s(%s)" % (e.get("text", ""), e.get("why", "")) for e in ex[:3])
+            lines.append("| %s | %s | %s | %s | %s |"
+                         % (pg, v.get("rot", 0), v.get("pale", 0), v.get("seal", 0), exs))
+        lines += ["", "判据（只认渲染图，不认模板）：与全页中位角差 8°~60° 判斜排"
+                  "（45° 水印命中，竖排正文落在 90° 之外不动）；墨色灰阶 ≥170 且全页墨不淡 判浅灰；"
+                  "彩色墨且不成水平行（角度不对齐或置信度低）判印章环形残字。"
+                  "公章上压着的水平红字（如备案日期）读得清就保留，不做图像层涂白。", ""]
 
     if not args.no_security_scan:
         lines += ["", "## 安全扫描", ""]
@@ -289,6 +309,7 @@ def main(argv=None):
             "min_score": args.min_score,
             "issues": [{"title": t, "detail": str(d)} for t, d in issues],
             "hidden": hidden,
+            "decorative": deco,
             "injections": [{"pattern": n, "text": t} for n, t in injections],
             "report": report,
         }

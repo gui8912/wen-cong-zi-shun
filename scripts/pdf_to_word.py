@@ -53,6 +53,16 @@ try:                                    # borderless-table reconstruction (optio
 except Exception:                       # keep the pipeline runnable without it
     btable = None
 
+try:                                    # 装饰层过滤（斜向水印 / 浅灰底纹 / 红章）
+    import deco_filter
+except Exception:
+    deco_filter = None
+
+try:                                    # 有框表：以印刷框线重建行列
+    import table_grid
+except Exception:
+    table_grid = None
+
 
 # ----------------------------------------------------------------------------- data
 @dataclass
@@ -229,6 +239,16 @@ def _render(page, dpi: int = 300) -> np.ndarray:
     elif pix.n == 1:
         img = np.repeat(img, 3, axis=2)
     return img
+
+
+def _quad_box(quad):
+    """OCR 四元组 -> 外接矩形 (x0, y0, x1, y1)。"""
+    try:
+        xs = [float(p[0]) for p in quad]
+        ys = [float(p[1]) for p in quad]
+        return (min(xs), min(ys), max(xs), max(ys))
+    except (TypeError, IndexError, ValueError):
+        return (0.0, 0.0, 0.0, 0.0)
 
 
 def _runs(arr: np.ndarray, thresh: float) -> List[Tuple[int, int]]:
@@ -679,6 +699,19 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
     lines: List[Line] = []
     tables: List[Table] = []
     table_boxes: List[Tuple[int, int, int, int]] = []
+    deco_stats: dict = {}
+
+    # 红色印章是否在图像层涂白：默认**不涂**。实测药监那枚章里除了环形乱码，
+    # 还压着一条水平清晰的"2023年02月02日"，正是"备案日期"的取值——涂白等于把
+    # 真数据删掉。环形字（每个字都斜着排）交给行级判据处理就够了：
+    # 彩色墨 + 角度不对齐 / 置信度低 -> 丢；彩色墨 + 水平且读得清 -> 留。
+    stamp_regions: List[dict] = []
+    if deco_filter is not None and getattr(deco_filter, "WHITEN_STAMPS", False):
+        try:
+            img, stamp_regions = deco_filter.whiten_red_stamps(img)
+        except Exception as e:
+            if debug:
+                print(f"[page {idx+1}] stamp whiten failed: {e}")
 
     if table_mode == "full" or idx in full_pages:
         table_boxes = [(0, 0, pw, ph)]
@@ -694,25 +727,40 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
     txts = _as_list(getattr(res, "txts", None))
     scores = _as_list(getattr(res, "scores", None))
 
-    def in_table_box(x0, y0, x1, y1):
-        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-        return any(bx0 <= cx <= bx1 and by0 <= cy <= by1 for bx0, by0, bx1, by1 in table_boxes)
-
+    # 装饰层过滤（斜向水印 / 浅灰底纹 / 印章残字）在全页尺度上判定，
+    # 判据见 deco_filter：角度对不齐、墨色浅到不像墨、彩色且不成行。
+    raw_items = []
     for li, (box, txt) in enumerate(zip(boxes, txts)):
         if not str(txt).strip():
             continue
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
         sc = 0.0
         if li < len(scores):
             try:
                 sc = float(scores[li])
             except (TypeError, ValueError):
                 sc = 0.0
+        raw_items.append({"text": str(txt), "quad": box, "score": sc})
+    if deco_filter is not None and raw_items:
+        try:
+            ann = deco_filter.annotate(raw_items, img)
+            kept, deco_stats = deco_filter.filter_items(ann)
+        except Exception as e:
+            if debug:
+                print(f"[page {idx+1}] deco filter failed: {e}")
+            kept, deco_stats = raw_items, {}
+        raw_items = kept
+    if deco_stats:
+        deco_stats["stamps"] = stamp_regions
+
+    def in_table_box(x0, y0, x1, y1):
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        return any(bx0 <= cx <= bx1 and by0 <= cy <= by1 for bx0, by0, bx1, by1 in table_boxes)
+
+    for it in raw_items:
+        x0, y0, x1, y1 = (it.get("box") or _quad_box(it["quad"]))
         if in_table_box(x0, y0, x1, y1):
             continue
-        lines.append(Line(idx, str(txt), x0, y0, x1, y1, score=sc))
+        lines.append(Line(idx, it["text"], x0, y0, x1, y1, score=it["score"]))
 
     if table_boxes:
         import cv2
@@ -728,19 +776,65 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
                 continue
             cpath = os.path.join(tmpdir, f"_p2w_t_{idx}_{bi}.png")
             cv2.imwrite(cpath, cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+            rows: List[List[str]] = []
+            source = "rapid_table"
+            cres = None
             try:
                 cres = ocr(cpath)
-                ocr_res = [(getattr(cres, "boxes", None),
-                            getattr(cres, "txts", None),
-                            getattr(cres, "scores", None))]
-                out = rt(cpath, ocr_results=ocr_res)
-                htmls = _as_list(getattr(out, "pred_htmls", None))
-                rows = html_to_rows(htmls[0]) if htmls else []
             except Exception as e:
                 if debug:
-                    print(f"[page {idx+1}] table {bi} failed: {e}")
-                rows = []
-            tables.append(Table(idx, by0, by1, rows, "rapid_table",
+                    print(f"[page {idx+1}] table {bi} ocr failed: {e}")
+
+            # ① 先按印刷框线重建：框线是排版事实，比模型猜的行边界可靠
+            #    （模型把"格子第一行"漏掉、"格子最后一行"推到下一格，见 table_grid 注释）
+            citems = []
+            if cres is not None:
+                for b, t, sc in zip(_as_list(getattr(cres, "boxes", None)),
+                                    _as_list(getattr(cres, "txts", None)),
+                                    _as_list(getattr(cres, "scores", None))):
+                    if not str(t).strip():
+                        continue
+                    try:
+                        fsc = float(sc)
+                    except (TypeError, ValueError):
+                        fsc = 0.0
+                    citems.append({"text": str(t), "quad": b, "score": fsc})
+            if table_grid is not None and citems:
+                gitems = citems
+                if deco_filter is not None:
+                    try:
+                        gitems, _cs = deco_filter.filter_items(
+                            deco_filter.annotate(citems, crop))
+                    except Exception:
+                        gitems = citems
+                try:
+                    ginfo = table_grid.reconstruct(crop, gitems, debug=debug)
+                except Exception as e:
+                    ginfo = None
+                    if debug:
+                        print(f"[page {idx+1}] grid rebuild failed: {e}")
+                if ginfo and ginfo["rows"]:
+                    rows = ginfo["rows"]
+                    source = "ruled-grid"
+                    if debug:
+                        print(f"[page {idx+1}] table {bi}: ruled-grid "
+                              f"{ginfo['n_rows']}x{ginfo['n_cols']} "
+                              f"assigned={ginfo['assigned']}")
+
+            # ② 框线检不出（或重建结果不合理）就退回表格模型
+            if not rows and cres is not None:
+                try:
+                    ocr_res = [(getattr(cres, "boxes", None),
+                                getattr(cres, "txts", None),
+                                getattr(cres, "scores", None))]
+                    out = rt(cpath, ocr_results=ocr_res)
+                    htmls = _as_list(getattr(out, "pred_htmls", None))
+                    rows = html_to_rows(htmls[0]) if htmls else []
+                except Exception as e:
+                    if debug:
+                        print(f"[page {idx+1}] table {bi} failed: {e}")
+                    rows = []
+            tables.append(Table(idx, by0, by1, rows, source,
                                 x0=bx0, x1=bx1))
 
     # ------------------------------------------------------------------ borderless
@@ -807,6 +901,10 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
 
     if debug:
         print(f"[page {idx+1}] scan: {len(lines)} lines, {len(tables)} tables, {len(table_boxes)} regions")
+        if deco_stats and any(deco_stats.get(k) for k in ("rot", "pale", "seal")):
+            print(f"[page {idx+1}] deco removed: rot={deco_stats.get('rot', 0)} "
+                  f"pale={deco_stats.get('pale', 0)} seal={deco_stats.get('seal', 0)} "
+                  f"skew={deco_stats.get('skew', 0)} ink={deco_stats.get('ink_gray', 0)}")
         if render_dpi != CANON_DPI:
             print(f"[page {idx+1}] rendered at {render_dpi}dpi, coords scaled to {CANON_DPI}dpi space")
     # 坐标归一（见 CANON_DPI 注释）
@@ -816,6 +914,7 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
             ln.x0 *= k; ln.x1 *= k; ln.y0 *= k; ln.y1 *= k
         for tb in tables:
             tb.x0 *= k; tb.x1 *= k; tb.y0 *= k; tb.y1 *= k
+    process_scan_page.last_deco = deco_stats
     return lines, tables
 
 
@@ -855,7 +954,7 @@ def _rows_similar(a, b) -> float:
     return difflib.SequenceMatcher(None, ta, tb).ratio()
 
 
-def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float) -> int:
+def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float):
     """跨页表合并（P0-3）。
 
     旧行为：下一页的表头 + 上一页的表体是两个独立表，用户得手工拼。
@@ -864,6 +963,9 @@ def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float) 
       * 页面相邻，且上一表贴页底（底边 > 86% 页高）、下一表贴页顶（顶边 < 16% 页高）；
       * 列数相同（>=2），左右边界偏差 < 5% 页宽；
       * 下一页首行与上一页首行高度相似 → 视为重复表头，去掉。
+
+    返回 (合并后的块列表, 合并了几处)。注意：旧版只返回计数、丢掉新列表，
+    导致续页那张表既"被并进去"又"还留在原位"，成稿里同一批平台名录出现两遍。
     """
     out: List[Block] = []
     merged = 0
@@ -901,7 +1003,7 @@ def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float) 
             continue
         out.append(b)
         i += 1
-    return merged
+    return out, merged
 
 
 _H_PATTERNS = [
@@ -951,7 +1053,8 @@ def _grade_headings(blocks: List[Block], med_h: float) -> int:
 
 # ----------------------------------------------------------------------------- page cache
 def _cache_tag(args) -> str:
-    return (f"dpi{args.dpi}-{args.table_mode}-"
+    # v2: 装饰层过滤 + 框线重建上线，旧缓存不可复用（那时会把水印读成正文）
+    return (f"v2-dpi{args.dpi}-{args.table_mode}-"
             f"{'nobl' if args.no_borderless else 'bl'}-"
             f"{'small' if args.fast_ocr else 'medium'}-r{args.retry_low_score:g}")
 
@@ -1058,6 +1161,31 @@ def _h_overlap_ratio(a: Line, b: Line) -> float:
     return inter / max(1.0, narrow)
 
 
+def _reading_order(lines: List[Line], med_h: float) -> List[Line]:
+    """同一视觉行内的碎片按 x 排（先左后右），再逐行往下。
+
+    为什么需要：右对齐的编号/日期常被 OCR 拆成"值在左、标签在右"的两块，两块
+    y0 只差几个像素，直接按 y0 排序就会把顺序颠倒（实测备案号会排成
+    "（桂玉）网械销售备字（2023）第 / 备案号： / 00001号"）。
+    """
+    items = sorted(lines, key=lambda l: (l.page, l.col, l.y0, l.x0))
+    tol = max(6.0, med_h * 0.45)
+    out: List[Line] = []
+    i = 0
+    while i < len(items):
+        j = i
+        row = [items[i]]
+        while (j + 1 < len(items)
+               and items[j + 1].page == items[i].page
+               and items[j + 1].col == items[i].col
+               and abs(items[j + 1].y0 - items[i].y0) <= tol):
+            j += 1
+            row.append(items[j])
+        out.extend(sorted(row, key=lambda l: l.x0))
+        i = j + 1
+    return out
+
+
 def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
     """Merge OCR lines into paragraphs.
 
@@ -1072,7 +1200,7 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
     usable = [ln for ln in lines if not ln.drop and ln.text.strip()]
     if not usable:
         return []
-    usable.sort(key=lambda l: (l.page, l.col, l.y0, l.x0))
+    usable = _reading_order(usable, median_height)
     blocks: List[Block] = []
     cur: List[Line] = []
 
@@ -1105,7 +1233,10 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
         indented = indent > max(12.0, median_height * 0.9)
         close = pitch_ratio < 1.65
         aligned = h_ov >= 0.55
-        if same_page and same_col and close and aligned and not indented:
+        # 同一视觉行（基线几乎相同）上的两块，多半是"标签 + 右对齐取值"，
+        # 左右并排但横向不重叠，按断行判据会被拆成两段——这里直接认成一段。
+        same_row = abs(ln.y0 - prev.y0) <= max(6.0, median_height * 0.45)
+        if same_page and same_col and (same_row or (close and aligned and not indented)):
             cur.append(ln)
         else:
             flush()
@@ -1237,6 +1368,7 @@ def main(argv=None):
 
     all_lines: List[Line] = []
     all_tables: List[Table] = []
+    deco_pages: dict = {}          # page idx -> 装饰层剔除统计
     heights = []
     widths = []
     t0 = time.time()
@@ -1256,6 +1388,7 @@ def main(argv=None):
             ls, ts = process_scan_page(page, idx, ocr, args.table_mode, full_pages,
                                        args.debug, borderless=not args.no_borderless,
                                        render_dpi=args.dpi)
+            deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
             # 页面级置信度回落：只有"多数行都糊"的页才值得付双倍代价重跑
             if args.retry_low_score > 0 and args.retry_dpi > args.dpi and ls:
                 low = [l for l in ls if l.score < args.retry_low_score]
@@ -1265,6 +1398,7 @@ def main(argv=None):
                     ls2, ts2 = process_scan_page(page, idx, ocr, args.table_mode, full_pages,
                                                  args.debug, borderless=not args.no_borderless,
                                                  render_dpi=args.retry_dpi)
+                    deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
                     ok, why = _retry_verdict(ls, ts, ls2, ts2)
                     if not ok:
                         print(f"[page {idx+1}] retry rejected: {why}", flush=True)
@@ -1300,7 +1434,7 @@ def main(argv=None):
     # columns read left-to-right so multi-column pages stop interleaving.
     blocks.sort(key=lambda b: (b.page, b.col, 0 if b.elevated else 1, b.y0))
 
-    merged_tables = _merge_cross_page_tables(blocks, adj_h, page_w_med)
+    blocks, merged_tables = _merge_cross_page_tables(blocks, adj_h, page_w_med)
     if merged_tables and args.debug:
         print(f"[tables] merged {merged_tables} cross-page continuation(s)")
     graded = _grade_headings(blocks, med_h)
@@ -1325,6 +1459,9 @@ def main(argv=None):
                         "box": [round(t.x0, 1), round(t.y0, 1),
                                 round(t.x1, 1), round(t.y1, 1)]}
                        for t in all_tables],
+            # 被当作装饰层剔除的东西（斜向水印/浅灰底纹/红章残字），逐页记账，
+            # 自检报告里会写明——静默丢字是红线，必须留痕。
+            "decorative": {str(k + 1): v for k, v in deco_pages.items() if v},
         }
         ap_path = os.path.abspath(args.audit_json)
         os.makedirs(os.path.dirname(ap_path), exist_ok=True)
