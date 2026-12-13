@@ -24,7 +24,9 @@ Usage
   python pdf_to_word.py INPUT.pdf -o OUTPUT.docx --no-borderless --debug
   python pdf_to_word.py INPUT.pdf -o OUTPUT.docx --table-mode full --debug
 
-All models run locally from D:\\OCR\\env. First run may download SLANETPLUS (7.4MB) once.
+Models run locally; PPOCRV6 medium weights come from --models-dir,
+PDF2WORD_MODELS_DIR, models/PP-OCRv6, or RapidOCR's own weights (first run
+may fetch them once). No cloud OCR, no uploads.
 """
 import argparse
 import io
@@ -41,8 +43,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import fitz  # PyMuPDF
 import numpy as np
 
-ENGINE_DIR = r"D:\OCR\env"
-if ENGINE_DIR not in sys.path:
+# 可选的本机额外模块目录（作者本机的独立 OCR 环境）；不存在的路径不入 sys.path，
+# 免得在别人的机器上留下一个无效且可能遮蔽同名模块的搜索项。
+ENGINE_DIR = os.environ.get("PDF2WORD_ENGINE_DIR", "")
+if ENGINE_DIR and os.path.isdir(ENGINE_DIR) and ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -68,15 +72,10 @@ try:                                    # 复杂图形（流程图/示意图）�
 except Exception:
     figure_detect = None
 
-try:                                    # 定稿版式口径（A4/四号宋体/21 磅固定行距）
-    import docx_style
-except Exception:
-    docx_style = None
-
-try:                                    # 断行重排判据（终止标点/标题/落款/西文边界）
-    import para_rules
-except Exception:
-    para_rules = None
+# 版式与断行是核心交付口径，不是可选能力：缺模块必须当场报错，绝不静默
+# 退回旧样式/旧判据（用户拿到的成稿会不合规且毫无提示）。其余四个是可选增强。
+import docx_style
+import para_rules
 
 
 # ----------------------------------------------------------------------------- data
@@ -183,23 +182,39 @@ CANON_DPI = 300
 
 
 # ----------------------------------------------------------------------------- OCR engine
+# 作者本机的模型目录只是"优先候选"之一，绝不是运行前提。别的机器上由
+# RapidOCR 用自己的 PPOCRV6 medium 权重（首次自动准备），或由 --models-dir 指定。
 PPV6_DIR = r"D:\OCR\models\PP-OCRv6"
+_PPV6_FILES = ("PP-OCRv6_det_medium.onnx", "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+               "PP-OCRv6_rec_medium.onnx", "ppocrv6_dict.txt")
 
 
-def build_ocr(medium: bool = True):
+def resolve_models_dir(explicit: str = "") -> str:
+    """找一套完整的 PP-OCRv6 medium 权重；找不到返回 ""，交给 RapidOCR 自动准备。"""
+    cands = (explicit, os.environ.get("PDF2WORD_MODELS_DIR", ""),
+             os.path.join(SCRIPT_DIR, "..", "models", "PP-OCRv6"), PPV6_DIR)
+    for c in cands:
+        if c and all(os.path.isfile(os.path.join(c, f)) for f in _PPV6_FILES):
+            return os.path.abspath(c)
+    return ""
+
+
+def build_ocr(medium: bool = True, models_dir: str = ""):
     """Build local rapidocr engine.
 
     medium=True -> PP-OCRv6 medium (det 59MB + rec 73MB), highest accuracy, 12 threads.
-                   Matches D:\\OCR\\ocr_cli.py. Use for final OCR & line verification.
     medium=False -> built-in small models (whl-bundled), faster but less accurate.
+
+    权重来源：--models-dir / PDF2WORD_MODELS_DIR / 项目内 models/PP-OCRv6 /
+    作者本机 D:\\OCR\\models\\PP-OCRv6；都没有时不指定 model_path，由 RapidOCR
+    用自带的 PPOCRV6 medium 权重（首次自动准备），仍保持 medium 精度。
     """
     from rapidocr import RapidOCR
     if not medium:
         return RapidOCR()
     os.environ.setdefault("OMP_NUM_THREADS", "12")
     from rapidocr import EngineType, ModelType, OCRVersion
-    if not os.path.isdir(PPV6_DIR):
-        raise RuntimeError(f"PP-OCRv6 model dir missing: {PPV6_DIR}")
+    mdir = resolve_models_dir(models_dir)
     params = {
         "Global.log_level": "warning",
         "Global.use_preprocess_img": True,
@@ -209,16 +224,19 @@ def build_ocr(medium: bool = True):
         "Det.engine_type": EngineType.ONNXRUNTIME,
         "Det.ocr_version": OCRVersion.PPOCRV6,
         "Det.model_type": ModelType.MEDIUM,
-        "Det.model_path": os.path.join(PPV6_DIR, "PP-OCRv6_det_medium.onnx"),
         "Det.limit_side_len": 1600,
         "Det.limit_type": "max",
-        "Cls.model_path": os.path.join(PPV6_DIR, "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
         "Rec.engine_type": EngineType.ONNXRUNTIME,
         "Rec.ocr_version": OCRVersion.PPOCRV6,
         "Rec.model_type": ModelType.MEDIUM,
-        "Rec.model_path": os.path.join(PPV6_DIR, "PP-OCRv6_rec_medium.onnx"),
-        "Rec.rec_keys_path": os.path.join(PPV6_DIR, "ppocrv6_dict.txt"),
     }
+    if mdir:
+        params.update({
+            "Det.model_path": os.path.join(mdir, "PP-OCRv6_det_medium.onnx"),
+            "Cls.model_path": os.path.join(mdir, "ch_ppocr_mobile_v2.0_cls_mobile.onnx"),
+            "Rec.model_path": os.path.join(mdir, "PP-OCRv6_rec_medium.onnx"),
+            "Rec.rec_keys_path": os.path.join(mdir, "ppocrv6_dict.txt"),
+        })
     return RapidOCR(params=params)
 
 
@@ -913,7 +931,7 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
             continue
         # 不可见字符（软连字符/零宽空格/双向控制符）先剔掉：它们会打断
         # "整行纯数字等于页码"这类整行判定，也会让相同文字比对失败。
-        txt = para_rules.strip_invisible(it["text"]) if para_rules is not None else it["text"]
+        txt = para_rules.strip_invisible(it["text"])
         if not txt.strip():
             continue
         lines.append(Line(idx, txt, x0, y0, x1, y1, score=it["score"]))
@@ -1383,7 +1401,7 @@ def _right_edge_map(lines: List[Line]) -> Dict[Any, float]:
     "行尾是否顶满版心"是判断自然折行 / 段末行最可靠的信号。但直接取全页 x1 的
     高分位会被**落款、右对齐编号、超宽英文行**撑大（实测把 0.90 压到 0.78，
     正文折行全被判成段末）。所以先按左边界众数筛出"从正文左边界起行"的那些行，
-    再在它们里面取 95 分位；筛不出足够样本时才退回全页。
+    再在它们里面取 75 分位；筛不出足够样本时才退回全页。
     """
     groups: Dict[Any, List[Line]] = {}
     for ln in lines:
@@ -1418,8 +1436,12 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
       * vertical gap ratio  -- gap / median line height, must stay small;
       * horizontal overlap  -- shared x-span / narrower width, must stay high.
 
-    Plus a first-line indent test: a line that starts noticeably right of the
-    paragraph's opening line is a new paragraph even when the geometry is tight.
+    Plus an indent test relative to the **previous line** (not the page's left
+    margin): form continuations stop at the value column and would otherwise be
+    mistaken for an indented new paragraph.
+
+    The final verdict is delegated to para_rules.should_merge, which layers
+    punctuation / heading / signature / ASCII-boundary rules on top of geometry.
     """
     usable = [ln for ln in lines if not ln.drop and ln.text.strip()]
     if not usable:
@@ -1435,10 +1457,7 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
     def flush():
         if not cur:
             return
-        if para_rules is not None:
-            txt = para_rules.clean_cjk_spaces(para_rules.join_parts([x.text for x in cur]))
-        else:
-            txt = "".join(x.text.strip() for x in cur)
+        txt = para_rules.clean_cjk_spaces(para_rules.join_parts([x.text for x in cur]))
         if txt:
             hs = [x.y1 - x.y0 for x in cur]
             blocks.append(Block(cur[0].y0, "para", txt, page=cur[0].page,
@@ -1462,12 +1481,10 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
         if m is not None:
             pitch_base = m["pitch"]
             h_base = m["h"]
-            left_base = m["left"]
         else:
             # 少行页 / 统计不稳：换算到众数口径，等价于老代码 @1.65
             pitch_base = median_height * 1.65 / 1.35
             h_base = median_height
-            left_base = cur[0].x0
         pitch_ratio = (ln.y0 - prev.y0) / max(1.0, pitch_base)
         h_ov = _h_overlap_ratio(ln, prev)
         # 同一视觉行（基线几乎相同）上的两块，多半是"标签 + 右对齐取值"，
@@ -1484,14 +1501,10 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
         aligned = h_ov >= 0.55
         geo = same_page and same_col and (close and aligned and not deep_indent)
         re = right_edge.get((prev.page, prev.col), right_edge.get(prev.page))
-        ragged = para_rules.ragged_ratio(prev.x1, re) if (para_rules and re) else 1.0
-        if para_rules is not None:
-            merge = para_rules.should_merge(
-                prev, ln, geo, same_row=(same_row and same_col),
-                pitch_ratio=pitch_ratio, prev_ragged=ragged, cur_dx=dx,
-                tol=tol, same_page=same_page)
-        else:
-            merge = same_page and same_col and (same_row or geo)
+        ragged = para_rules.ragged_ratio(prev.x1, re) if re else 1.0
+        merge = para_rules.should_merge(
+            prev, ln, geo, same_row=(same_page and same_row and same_col),
+            prev_ragged=ragged, cur_dx=dx, tol=tol, same_page=same_page)
         if merge:
             cur.append(ln)
         else:
@@ -1512,18 +1525,15 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
     from docx import Document
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     doc = Document()
-    if docx_style is not None:
-        docx_style.apply_page(doc)
-        docx_style.apply_styles(doc)
+    docx_style.apply_page(doc)
+    docx_style.apply_styles(doc)
 
     for b in blocks:
         if b.kind == "para" and b.text:
-            if b.level and docx_style is not None:
+            if b.level:
                 docx_style.add_heading(doc, b.text, b.level)
-            elif docx_style is not None:
-                docx_style.add_body(doc, b.text)
             else:
-                doc.add_paragraph(b.text)
+                docx_style.add_body(doc, b.text)
         elif b.kind == "table" and b.rows:
             ncol = max(len(r) for r in b.rows)
             nrow = len(b.rows)
@@ -1534,13 +1544,11 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
                 for ci in range(ncol):
                     val = row[ci] if ci < len(row) else ""
                     tbl.cell(ri, ci).text = val
-            if docx_style is not None:
-                docx_style.style_table(tbl)
-            else:
-                tbl.style = "Table Grid"
+            # 快档没有独立的表头元数据，统一按"首行即表头"处理；
+            # 高精度档由 build_from_content 按 content.json 的 header 字段决定。
+            docx_style.style_table(tbl, header_rows=1)
             gap = doc.add_paragraph()
-            if docx_style is not None:
-                docx_style.fmt_para(gap)
+            docx_style.fmt_para(gap)
         elif b.kind == "figure" and b.img and os.path.isfile(b.img):
             # 复杂图形（流程图/示意图）：截图原样插入对应阅读顺序位置，
             # 宽度按原图占页宽比例缩放，最多占满正文宽度（A4 正文宽 170mm）。
@@ -1550,16 +1558,12 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
                 if b.x0 and b.x1 and b.x1 > b.x0:
                     w_in = min(6.0, max(1.5, (b.x1 - b.x0) / 300.0))
                 p = doc.add_paragraph()
-                if docx_style is not None:
-                    docx_style.fmt_para(p, WD_ALIGN_PARAGRAPH.CENTER)
-                else:
-                    p.alignment = 1
+                docx_style.fmt_para(p, WD_ALIGN_PARAGRAPH.CENTER)
                 p.add_run().add_picture(b.img, width=Inches(w_in))
                 gap = doc.add_paragraph()
-                if docx_style is not None:
-                    docx_style.fmt_para(gap)
-            except Exception:
-                pass
+                docx_style.fmt_para(gap)
+            except Exception as e:
+                print(f"WARN: 插图未能写入 {b.img}: {e}")
     doc.save(out_path)
 
 
@@ -1592,6 +1596,9 @@ def main(argv=None):
                     help="render dpi for the retry pass (default 400)")
     ap.add_argument("--cache-dir", default="",
                     help="reuse per-page OCR results from this dir (page-level checkpointing)")
+    ap.add_argument("--models-dir", default="",
+                    help="PP-OCRv6 medium weights dir; default: PDF2WORD_MODELS_DIR / "
+                         "models/PP-OCRv6 / RapidOCR's own PPOCRV6 medium weights")
     ap.add_argument("--no-figures", action="store_true",
                     help="disable complex-figure screenshot insertion (flowcharts/diagrams)")
     ap.add_argument("--figure-min-area", type=float, default=1.0,
@@ -1618,7 +1625,7 @@ def main(argv=None):
     need_ocr = True
     if need_ocr:
         try:
-            ocr = build_ocr(medium=not args.fast_ocr)
+            ocr = build_ocr(medium=not args.fast_ocr, models_dir=args.models_dir)
         except Exception as e:
             print(f"ERROR: local OCR engine unavailable: {e}")
             return 3

@@ -32,6 +32,10 @@ D:\OCR\env\Scripts\python.exe        Python 3.12
   pymupdf / opencv / python-docx 1.2 / lxml
 ```
 
+> 上面是**本机技能档**的解释器与权重路径，下面命令里的绝对路径只对本机有效。
+> 从 GitHub 拉取到别的机器时按 `README.md` 走 `pip install -r requirements.txt` + `python`，
+> 权重由 RapidOCR 自动准备或用 `--models-dir` 指定。
+
 ## 档位选择（先判断，再进对应工作流）
 
 | 档 | 触发条件 | 精度 | 成本 |
@@ -229,6 +233,7 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核
+- `tests/test_rules.py`：可复现的规则级回归（12 条断言，不跑 OCR）；改版式或断行规则后先跑 `python tests\test_rules.py`
 - `references/workflow.md`：算法、踩坑、借鉴来源与许可证、API 速查、实测结果
 
 高精度档：

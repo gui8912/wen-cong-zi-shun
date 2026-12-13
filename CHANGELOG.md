@@ -1,5 +1,24 @@
 # 变更记录
 
+## 1.3.1 — 2026-12-14 独立复审整改（发布前必改项）
+
+第三方盲评（只看 diff 与源码、实跑双版本对照）后的整改。全部按"能实跑必须实跑"验证。
+
+| 级别 | 改动 | 证据与实现 |
+|---|---|---|
+| 严重 | **去掉模型路径硬编码，干净机器可直接跑** | `pdf_to_word.py` 新增 `--models-dir` 与 `resolve_models_dir()`，候选顺序：`--models-dir` / `PDF2WORD_MODELS_DIR` / 项目内 `models/PP-OCRv6` / 作者本机 `D:\OCR\models\PP-OCRv6`；都不存在时**不指定 model_path**，由 RapidOCR 用自带 PPOCRV6 medium 权重（首次自动准备），仍是 medium 精度。`ENGINE_DIR` 三处改为环境变量 `PDF2WORD_ENGINE_DIR` 且目录存在才入 `sys.path`；`/api/health` 的 `engine`/`models` 与 `_detect_python` 兜底同步改为不写死路径 |
+| 严重 | **跨页续段由死分支改为真生效** | `para_rules.should_merge` ⑧ 原来要求 `geo_merge`，而调用方的 `geo` 含 `same_page`、跨页恒 False。改按自身三条件裁决（顶满 ≥0.90 + 不缩进 + 上行无强/弱终止标点） |
+| 严重 | **跨页同 y 坐标不再被强制并段** | 调用处 `same_row` 补 `same_page`；此前"同一视觉行"优先级最高、会压过跨页判定 |
+| 一般 | 补申报 1.3.0 漏记的夹带改动 | `_merge_two_passes` 回补加纵向邻近判据（实测药监件补回 `4509024135461`），原 1.3.0 清单未列 |
+| 一般 | **核心口径不再静默降级** | `docx_style` / `para_rules` 改硬 import，删掉 `write_docx` / `lines_to_paragraphs` / `process_scan_page` 里全部 `is not None` 旧口径分支；缺模块立即报错而非悄悄出旧版式 |
+| 一般 | **结果级缓存签名覆盖全部 scripts** | 由固定 5 个文件改为 `scripts/*.py` 全量 mtime + 模型来源，单改版式/断行模块不会再命中旧成稿 |
+| 一般 | 注释与代码对齐 | `_right_edge_map` 的 95→75 分位、`lines_to_paragraphs` 的"相对段落首行"→"相对上一行"、`docx_style` 的"页眉页脚归零"→"与页边距对齐"、跨页注释与实际条件；删掉未用的 `left_base` 与 `should_merge.pitch_ratio` |
+| 一般 | 快档表格口径显式化 | `write_docx` 显式 `style_table(tbl, header_rows=1)` 并注明"快档无表头元数据，首行即表头"；`style_table` docstring 说明 `header_rows` 语义 |
+| 一般 | **新增可复现回归 `tests/test_rules.py`** | 12 条 unittest 断言，覆盖 4 个修复点、跨页两处边界、定稿版式、模型目录解析、缓存签名敏感性；`python tests/test_rules.py` |
+| 一般 | 依赖探测与文档订正 | `_has_deps` 由 `fitz, docx` 补齐为 `fitz, docx, numpy, cv2, rapidocr, onnxruntime`；README 补实测 Python 版本、模型来源、`--models-dir`、1.3.0 的三条已知边界与测试命令；插图失败不再静默 `pass`，改为 `WARN` 日志 |
+
+回归：`tests/test_rules.py` 12 项全过；8 样本 × 2 版实跑对照 + 1.3.0 基线复跑，段落文本守恒、表格首末一致。
+
 ## 1.3.0 — 2026-12-14
 
 融入 `scanned-pdf-ocr` 技能的**定稿版式口径**（7.1 节）与**断行重排判据**（3.3–3.5 节）。

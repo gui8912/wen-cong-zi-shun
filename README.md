@@ -16,6 +16,10 @@
 
 ---
 
+## 1.3.1 独立复审整改（2026-12-14）
+
+发布前盲评整改：去掉模型路径硬编码（普通笔记本拉取后可直接跑）、修好"跨页续段"死分支与跨页同 y 误并段、核心版式/断行模块不再静默降级、结果级缓存签名覆盖全部脚本，并补上 `tests/test_rules.py` 可复现回归。详见 `CHANGELOG.md`。
+
 ## 1.3.0 定稿版式 + 断行重排（2026-12-14）
 
 融入既有公文排版口径：**生成即合规**，不用再手工调格式。
@@ -92,14 +96,13 @@ cd wen-cong-zi-shun
 
 ## 装依赖
 
-要求 Python 3.9+。表格结构识别与 OCR 走 onnxruntime，**不需要 GPU**，CPU 即可。
+要求 Python **3.12**（实测 3.12.10；实测组合里 `onnxruntime`/`numpy` 要求 ≥3.12，`pymupdf` ≥3.10）。表格结构识别与 OCR 走 onnxruntime，**不需要 GPU**，CPU 即可。
 
 ```bat
 pip install -r requirements.txt
 ```
 
-首次运行会下载 PP-OCRv6 与 SLANetPlus 权重（约 140MB），之后全程离线。
-模型默认落在 RapidOCR 的缓存目录，可用 `--models-dir` 指定。
+OCR 用 PP-OCRv6 medium。权重按 `--models-dir` → 环境变量 `PDF2WORD_MODELS_DIR` → 项目内 `models/PP-OCRv6` 的顺序找；都没有时由 RapidOCR 用自己的 PPOCRV6 medium 权重（首次自动准备，约 140MB），之后全程离线。想用更低精度但零下载的内置 small 模型，加 `--fast-ocr`。
 
 ## 启动工作台
 
@@ -111,6 +114,8 @@ pip install -r requirements.txt
 ```bat
 python app\server.py --port 9800 --open
 ```
+
+服务台本身只用标准库；转换脚本的解释器按 `PDF2WORD_PYTHON` → 项目内 `.venv`/`venv` → 当前解释器 → `PDF2WORD_PYTHON_FALLBACK` 的顺序探测，要求装齐 `fitz/docx/numpy/cv2/rapidocr/onnxruntime`。`启动.bat` 会在本机独立 OCR 环境存在时自动设好兜底，别的机器不需要它。
 
 界面三个页签，外加一个常驻日志抽屉：
 
@@ -145,7 +150,8 @@ python scripts\verify_lines.py "输入.pdf" --audit-json "底稿.json" -o "存�
 | `--table-pages 1,3-5` | 指定页整页当表格。**2 列无线表必须用它**，自动检测只认 ≥3 列 |
 | `--no-borderless` | 关闭无线表自动重建（怀疑误判时） |
 | `--retry-low-score 0.90` / `--retry-dpi 400` | 页面级置信度回落；`0` 关闭 |
-| `--cache-dir DIR` | 页级缓存目录 |
+| `--cache-dir DIR` | 页级缓存目录（每个任务请单独给一个目录，缓存键按页码而非文件） |
+| `--models-dir DIR` | 指定 PP-OCRv6 medium 权重目录；不指定则由 RapidOCR 自动准备 |
 | `--fast-ocr` | 换 small 模型求快，精度下降，不推荐 |
 | `--audit-json PATH` | 底稿导出（每行文本 / 置信度 / 坐标 / 是否丢弃），校验与叠加层都靠它 |
 
@@ -190,6 +196,18 @@ work/<任务id>/
 - **页眉边界**：若某本书的页眉本身就是大字号书名，会被当标题保留，需人工删。
 - **图片内文字**不转写。
 - 逐行复核是"双路径 OCR 交叉比对"（原图直识 vs 灰度去底色再识），不是真正看图；最终以人工对照原页 PNG 为准。
+- **断行判据的边界**：行首编号缺失、直接以文字开头的标题行认不出；正文里独占一行的"xxxx年xx月xx日"会被当落款保护；"块标记开头 + 短 + 无句读"三条件全中的正文折行可能少合并一次（详见 `SKILL.md`）。
+- **跨页续段**：仅当上行顶满版心 ≥90%、本行不缩进、上行无终止标点时才续段；不满足就按换页断开。
+- **英文段落**：西文保护按"两侧都是字母就断"，但顶满版心的行仍并回；原件若把英文两句各占满一行，也会并成一段。
+- **浅灰判据**：墨色取"比纸面暗的像素"的 25 分位；笔画极稀的细字在小字号合成件上仍可能被误判为底纹，误删会在自检报告"装饰层剔除"里留痕。
+
+## 回归测试
+
+```bat
+python tests\test_rules.py
+```
+
+12 条规则级断言（不跑 OCR）：4 个修复点、跨页断行两处边界、定稿版式、模型目录解析、结果级缓存签名敏感性。改版式或断行规则后先跑它。
 
 ## 借鉴与许可（保留声明，勿删）
 

@@ -24,8 +24,8 @@ import time
 
 import fitz  # PyMuPDF
 
-ENGINE_DIR = r"D:\OCR\env"
-if ENGINE_DIR not in sys.path:
+ENGINE_DIR = os.environ.get("PDF2WORD_ENGINE_DIR", "")
+if ENGINE_DIR and os.path.isdir(ENGINE_DIR) and ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
 

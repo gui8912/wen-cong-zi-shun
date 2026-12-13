@@ -154,9 +154,9 @@ def ragged_ratio(x1: float, right_edge: float) -> float:
 
 # ---------------------------------------------------------------- 裁决
 def should_merge(prev, cur, geo_merge: bool, same_row: bool = False,
-                 pitch_ratio: float = 1.0, prev_ragged: float = 1.0,
-                 cur_dx: float = 0.0, tol: float = 12.0,
-                 same_page: bool = True, debug: bool = False) -> bool:
+                 prev_ragged: float = 1.0, cur_dx: float = 0.0,
+                 tol: float = 12.0, same_page: bool = True,
+                 debug: bool = False) -> bool:
     """判断 cur 这一行是否应并入上一行所在的段落。
 
     prev / cur 是带 .text / .x0 / .x1 的行对象。geo_merge 由几何判据给出。
@@ -196,9 +196,12 @@ def should_merge(prev, cur, geo_merge: bool, same_row: bool = False,
     if ascii_boundary(ptext, ctext) and prev_ragged < 0.95:
         return _out(False, "西文边界", debug)
 
-    # ⑧ 跨页：只在上一行几乎顶满、本行不缩进且上一行无终止标点时才续段
+    # ⑧ 跨页：上一行几乎顶满、本行不缩进、上一行无终止标点，才续段。
+    #    这里不能再把 geo_merge 当条件：调用方的 geo 含 same_page，跨页时恒为
+    #    False，那样整条跨页续段就成了死分支。
     if not same_page:
-        ok = geo_merge and prev_ragged >= 0.90 and abs(cur_dx) <= tol
+        ok = (prev_ragged >= 0.90 and abs(cur_dx) <= tol
+              and not ends_strong(ptext) and not ends_weak(ptext))
         return _out(ok, "跨页续段" if ok else "换页", debug)
 
     return _out(geo_merge, "几何判据", debug)

@@ -14,7 +14,7 @@ references/build_template.py（同一用户长期在用的排版规范），本�
 from docx.enum.table import WD_ALIGN_VERTICAL
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml.ns import qn
-from docx.shared import Mm, Pt
+from docx.shared import Mm, Pt, RGBColor
 
 # ---------------------------------------------------------------- 版式常量
 CN_FONT = "宋体"
@@ -86,7 +86,7 @@ def apply_page(doc):
         sec.bottom_margin = Mm(MARGIN_MM)
         sec.left_margin = Mm(MARGIN_MM)
         sec.right_margin = Mm(MARGIN_MM)
-        # 页眉页脚留白归零，避免默认模板给正文让出多余空间
+        # 页眉页脚距离与页边距对齐，避免默认模板给正文让出多余空间
         try:
             sec.header_distance = Mm(MARGIN_MM)
             sec.footer_distance = Mm(MARGIN_MM)
@@ -119,7 +119,6 @@ def apply_styles(doc):
         hs.font.name = EN_FONT
         hs.font.size = Pt(size)
         hs.font.bold = bold
-        from docx.shared import RGBColor
         hs.font.color.rgb = RGBColor(0, 0, 0)
         try:
             rf = hs.element.get_or_add_rPr().get_or_add_rFonts()
@@ -168,7 +167,11 @@ def add_caption(doc, text):
 
 
 def style_table(tbl, header_rows=1):
-    """表格：Table Grid 框线、无底纹、表内小四居中、首行加粗当表头。"""
+    """表格：Table Grid 框线、无底纹、表内小四居中；前 header_rows 行加粗当表头。
+
+    快档无独立表头元数据，调用方传 1 表示"首行即表头"；高精度档按
+    content.json 是否给了 header 传 1 或 0。
+    """
     tbl.style = "Table Grid"
     for ri, row in enumerate(tbl.rows):
         for cell in row.cells:

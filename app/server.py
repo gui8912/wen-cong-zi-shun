@@ -67,22 +67,37 @@ def _cache_signature(opts: dict) -> str:
     h = hashlib.sha256()
     for k in keys:
         h.update(f"{k}={opts.get(k)!r}|".encode("utf-8", "replace"))
-    # 引擎代码变了也必须失效：把脚本 mtime 混进签名
-    for name in ("pdf_to_word.py", "deco_filter.py", "table_grid.py",
-                 "borderless_table.py", "audit.py"):
-        p = os.path.join(SCRIPTS, name)
-        try:
+    # 引擎/版式/判据任一脚本变了都必须失效：直接取 scripts 下全部 .py 的 mtime，
+    # 免得新增模块（如 docx_style.py / para_rules.py）漏进来后旧成稿被反复复用。
+    try:
+        for name in sorted(n for n in os.listdir(SCRIPTS) if n.endswith(".py")):
+            p = os.path.join(SCRIPTS, name)
             h.update(f"{name}@{int(os.path.getmtime(p))}|".encode())
-        except Exception:
-            pass
+    except Exception:
+        pass
+    # 模型来源换了也不能命中旧结果
+    h.update(f"models={os.environ.get('PDF2WORD_MODELS_DIR', '')}|".encode())
     return h.hexdigest()[:12]
 
 
+def _engine_models_dir() -> str:
+    """与 pdf_to_word.resolve_models_dir 同口径的模型目录；空表示由 RapidOCR 自动准备。"""
+    files = ("PP-OCRv6_det_medium.onnx", "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+             "PP-OCRv6_rec_medium.onnx", "ppocrv6_dict.txt")
+    for c in (os.environ.get("PDF2WORD_MODELS_DIR", ""),
+              os.path.join(SCRIPTS, "..", "models", "PP-OCRv6"),
+              r"D:\OCR\models\PP-OCRv6"):
+        if c and all(os.path.isfile(os.path.join(c, f)) for f in files):
+            return os.path.abspath(c)
+    return ""
+
+
 def _has_deps(exe: str) -> bool:
-    """解释器是否装齐了引擎依赖（pymupdf + python-docx）。"""
+    """解释器是否装齐引擎依赖（渲染 + 成稿 + OCR 全链路），缺一样都不能选它。"""
     try:
-        r = subprocess.run([exe, "-c", "import fitz, docx"],
-                           capture_output=True, timeout=25)
+        r = subprocess.run(
+            [exe, "-c", "import fitz, docx, numpy, cv2, rapidocr, onnxruntime"],
+            capture_output=True, timeout=25)
         return r.returncode == 0
     except Exception:
         return False
@@ -101,10 +116,10 @@ def _detect_python() -> str:
             return cand
     if sys.executable and _has_deps(sys.executable):
         return sys.executable
-    # 作者本机把依赖装在独立环境里（OCR 栈同源）；别的机器走上面的分支
-    for cand in (r"D:\OCR\env\Scripts\python.exe",):
-        if os.path.isfile(cand) and _has_deps(cand):
-            return cand
+    # 可选的本机约定路径，由环境变量给出；不写死任何机器的绝对目录
+    fallback = os.environ.get("PDF2WORD_PYTHON_FALLBACK", "")
+    if fallback and os.path.isfile(fallback) and _has_deps(fallback):
+        return fallback
     return sys.executable
 
 
@@ -535,7 +550,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 return self._json({
                     "ok": True, "python": _py(),
-                    "engine": os.path.isdir(r"D:\OCR\models\PP-OCRv6"),
+                    # 没有显式权重目录时由 RapidOCR 自动准备 PPOCRV6 medium，
+                    # 不能因为不是作者本机的 D:\OCR 就报"模型缺失"。
+                    "engine": bool(_engine_models_dir()) or _has_deps(_py()),
+                    "models": _engine_models_dir() or "rapidocr-auto",
                     "workdir": WORK_DIR, "jobs": len(JOBS),
                 })
             if path == "/api/jobs":
