@@ -91,9 +91,17 @@ def ink_profile(img: np.ndarray, quad) -> Optional[Dict[str, float]]:
         return None
     crop = img[iy0:iy1, ix0:ix1].astype(np.float32)
     gray = crop.mean(axis=2)
-    # 15 分位落在笔画上：浅灰水印也取得准（实测 219~235），深墨正文也取得准（13~80）
-    thr = float(np.percentile(gray, 15))
-    dark = gray <= max(thr, 1.0)
+    # 墨色取"笔画芯"的灰阶。这里不能直接取全框 15 分位：**笔画稀疏的短行**
+    # （落款日期、`02`、页码）墨点占比可能不到 15%，15 分位会落回白纸（255），
+    # 于是被当成"浅灰底纹"整行删掉（实测落款日期 2026年12月13日 就被误删）。
+    # 先挑出比纸面暗的像素：够多说明有真笔画，取其中较深的一档；一个都没有
+    # （真正的水印/底纹是均匀浅灰，没有"深芯"）才退回全框分位。
+    paper_dark = gray[gray < 200.0]
+    if paper_dark.size >= 12:
+        gval = float(np.percentile(paper_dark, 25))
+    else:
+        gval = float(np.percentile(gray, 15))
+    dark = gray <= max(gval + 8.0, 1.0)
     if int(dark.sum()) < 12:
         return None
     px = crop[dark]

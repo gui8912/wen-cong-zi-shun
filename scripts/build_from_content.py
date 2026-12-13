@@ -46,6 +46,8 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.shared import Pt, Cm
 
+import docx_style          # 定稿版式口径（A4/四号宋体/固定 21 磅/标题分级）
+
 VALID_KINDS = {"ch", "sec", "head", "sub", "body", "fig", "table", "notice"}
 
 
@@ -70,9 +72,7 @@ def _set_cn_font(style, name="宋体", size=10.5):
 
 def _add_table(doc, header, rows, title=""):
     if title:
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run(p.add_run(title), name="宋体", size=10.5, bold=True)
+        docx_style.add_caption(doc, title)
     grid = []
     if header:
         grid.append([str(c) for c in header])
@@ -83,37 +83,27 @@ def _add_table(doc, header, rows, title=""):
         return
     ncol = max(len(r) for r in grid)
     tbl = doc.add_table(rows=len(grid), cols=ncol)
-    tbl.style = "Table Grid"
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     for ri, row in enumerate(grid):
         for ci in range(ncol):
-            cell = tbl.cell(ri, ci)
             val = row[ci] if ci < len(row) else ""
-            cell.text = ""
-            para = cell.paragraphs[0]
-            run = para.add_run(str(val))
-            _set_run(run, size=10, bold=(ri == 0 and bool(header)))
-    doc.add_paragraph()
+            tbl.cell(ri, ci).text = str(val)
+    # 表内小四、居中、首行加粗当表头（有 header 才算）
+    docx_style.style_table(tbl, header_rows=(1 if header else 0))
+    gap = doc.add_paragraph()
+    docx_style.fmt_para(gap)
 
 
 def build(content: dict, out_path: str) -> dict:
     doc = Document()
-    sec = doc.sections[0]
-    sec.top_margin = Cm(2.5)
-    sec.bottom_margin = Cm(2.5)
-    sec.left_margin = Cm(3.0)
-    sec.right_margin = Cm(3.0)
-
-    normal = doc.styles["Normal"]
-    _set_cn_font(normal, "宋体", 10.5)
-    normal.paragraph_format.line_spacing = 1.4
+    # 版式统一交给 docx_style（A4/四边 20mm/四号宋体/固定 21 磅/标题三级），
+    # 高精度档与快档必须出一个样子，否则同一份件两条路径的成稿不一样。
+    docx_style.apply_page(doc)
+    docx_style.apply_styles(doc)
 
     title = content.get("title", "").strip()
     if title:
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.paragraph_format.space_after = Pt(12)
-        _set_run(p.add_run(title), name="黑体", size=18, bold=True)
+        docx_style.add_heading(doc, title, 1)
 
     blocks = content.get("blocks", [])
     last_body_para = None
@@ -132,39 +122,31 @@ def build(content: dict, out_path: str) -> dict:
             continue
 
         if kind == "body" and b.get("cont") and last_body_para is not None:
-            last_body_para.add_run(text)
+            run = last_body_para.add_run(text)
+            docx_style.set_run_font(run)
             continue
 
-        p = doc.add_paragraph()
-        pf = p.paragraph_format
-        if kind == "ch":
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            pf.space_before = Pt(18)
-            pf.space_after = Pt(12)
-            _set_run(p.add_run(text), name="黑体", size=16, bold=True)
-        elif kind == "sec":
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            pf.space_before = Pt(12)
-            pf.space_after = Pt(8)
-            _set_run(p.add_run(text), name="黑体", size=14, bold=True)
-        elif kind == "head":
-            pf.space_before = Pt(8)
-            _set_run(p.add_run(text), name="黑体", size=12, bold=True)
-        elif kind == "sub":
-            pf.first_line_indent = Cm(0.74)
-            _set_run(p.add_run(text), name="宋体", size=10.5, bold=True)
-        elif kind == "fig":
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            pf.space_before = Pt(4)
-            pf.space_after = Pt(8)
-            _set_run(p.add_run(text), name="宋体", size=9.5)
-        elif kind == "notice":
-            pf.left_indent = Cm(0.5)
-            _set_run(p.add_run(text), name="楷体", size=10, bold=False)
-        else:  # body
-            pf.first_line_indent = Cm(0.74)
-            pf.space_after = Pt(2)
-            _set_run(p.add_run(text), name="宋体", size=10.5)
+        if kind == "ch":            # 1 级：章
+            docx_style.add_heading(doc, text, 1)
+            p = doc.paragraphs[-1]
+        elif kind == "sec":         # 2 级：节
+            docx_style.add_heading(doc, text, 2)
+            p = doc.paragraphs[-1]
+        elif kind == "head":        # 3 级：一、/（一）
+            docx_style.add_heading(doc, text, 3)
+            p = doc.paragraphs[-1]
+        elif kind == "sub":         # 子项
+            docx_style.add_heading(doc, text, 4)
+            p = doc.paragraphs[-1]
+        elif kind == "fig":         # 图注：四号居中
+            p = docx_style.add_caption(doc, text)
+        elif kind == "notice":      # 存疑提示：楷体、缩进、不参与正文合并
+            p = doc.add_paragraph()
+            docx_style.fmt_para(p, WD_ALIGN_PARAGRAPH.LEFT, indent_chars=2)
+            docx_style.set_run_font(p.add_run(text), docx_style.BODY_PT,
+                                    False, cn="楷体")
+        else:                       # body
+            p = docx_style.add_body(doc, text)
             last_body_para = p
         if kind != "body":
             last_body_para = None

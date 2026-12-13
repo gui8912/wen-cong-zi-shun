@@ -68,6 +68,16 @@ try:                                    # 复杂图形（流程图/示意图）�
 except Exception:
     figure_detect = None
 
+try:                                    # 定稿版式口径（A4/四号宋体/21 磅固定行距）
+    import docx_style
+except Exception:
+    docx_style = None
+
+try:                                    # 断行重排判据（终止标点/标题/落款/西文边界）
+    import para_rules
+except Exception:
+    para_rules = None
+
 
 # ----------------------------------------------------------------------------- data
 @dataclass
@@ -901,7 +911,12 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
         x0, y0, x1, y1 = (it.get("box") or _quad_box(it["quad"]))
         if in_table_box(x0, y0, x1, y1):
             continue
-        lines.append(Line(idx, it["text"], x0, y0, x1, y1, score=it["score"]))
+        # 不可见字符（软连字符/零宽空格/双向控制符）先剔掉：它们会打断
+        # "整行纯数字等于页码"这类整行判定，也会让相同文字比对失败。
+        txt = para_rules.strip_invisible(it["text"]) if para_rules is not None else it["text"]
+        if not txt.strip():
+            continue
+        lines.append(Line(idx, txt, x0, y0, x1, y1, score=it["score"]))
 
     if table_boxes:
         import cv2
@@ -1122,7 +1137,10 @@ def _grade_headings(blocks: List[Block], med_h: float) -> int:
     """
     graded = 0
     for b in blocks:
-        if b.kind != "para" or not b.text or b.elevated:
+        # elevated 的块是"页首大字号行没被当页眉删掉"保留下来的，正是章标题
+        # 出现的形态（如"第一章 总则"），必须参与分级；原来这里 skip 掉了它们，
+        # 导致章标题永远拿不到 Heading 1。
+        if b.kind != "para" or not b.text:
             continue
         t = b.text.strip()
         if len(t) > 30 or _TERM_PUNCT.search(t):
@@ -1241,7 +1259,14 @@ def _merge_two_passes(old_ls: List[Line], new_ls: List[Line],
         # 交给 audit 标记复核，绝不在合并阶段丢字。
         if j in used or not ol.text.strip():
             continue
-        if any(ov(ol, nl) >= 0.3 for nl in new_ls):
+        # "被覆盖"必须同时看横向重叠**和纵向邻近**：只看横向重叠会把同一列、
+        # 不同高度的行当成重复（实测把「4509024135461」当成"备案日期"那行覆盖了）。
+        def covered(nl, ol=ol):
+            if ov(ol, nl) < 0.3:
+                return False
+            cy = abs((ol.y0 + ol.y1) / 2 - (nl.y0 + nl.y1) / 2)
+            return cy <= 0.6 * max(ol.y1 - ol.y0, nl.y1 - nl.y0, 1.0)
+        if any(covered(nl) for nl in new_ls):
             continue
         ol.retried = True
         new_ls.append(ol)
@@ -1337,6 +1362,11 @@ def _page_typography(lines: List[Line], global_h: float) -> Dict[int, Dict[str, 
             if 0.3 * global_h <= d <= 3.0 * global_h:
                 pitches.append(d)
         p_mode = _mode_of(pitches, min_n=8)
+        if p_mode is None and pitches:
+            # 众数样本不足（少行页）时用中位数，而不是"行高 × 1.22"的换算：
+            # 实测 9.5pt 正文配 21 磅行距时实际行距是行高的 2 倍，换算值偏小一半，
+            # 会把正常的段内折行判成"跨段"。
+            p_mode = float(np.median(pitches))
         lefts = [l.x0 for l in ls]
         l_mode = _mode_of(lefts, tol=0.08, min_n=6)
         if h_mode is None and p_mode is None:
@@ -1344,6 +1374,38 @@ def _page_typography(lines: List[Line], global_h: float) -> Dict[int, Dict[str, 
         out[pg] = {"h": h_mode or global_h,
                    "pitch": p_mode or (global_h * 1.65 / 1.35),
                    "left": l_mode if l_mode is not None else float(np.median(lefts))}
+    return out
+
+
+def _right_edge_map(lines: List[Line]) -> Dict[Any, float]:
+    """按 (页, 栏) 统计版心右边界。
+
+    "行尾是否顶满版心"是判断自然折行 / 段末行最可靠的信号。但直接取全页 x1 的
+    高分位会被**落款、右对齐编号、超宽英文行**撑大（实测把 0.90 压到 0.78，
+    正文折行全被判成段末）。所以先按左边界众数筛出"从正文左边界起行"的那些行，
+    再在它们里面取 95 分位；筛不出足够样本时才退回全页。
+    """
+    groups: Dict[Any, List[Line]] = {}
+    for ln in lines:
+        groups.setdefault((ln.page, ln.col), []).append(ln)
+    out: Dict[Any, float] = {}
+    for key, ls in groups.items():
+        hs = [l.y1 - l.y0 for l in ls]
+        h_med = float(np.median(hs)) if hs else 1.0
+        lefts = [l.x0 for l in ls]
+        l_ref = _mode_of(lefts, tol=0.05, min_n=2)
+        if l_ref is None:
+            l_ref = float(np.median(lefts))
+        tol = max(24.0, 1.2 * h_med)
+        body = [l.x1 for l in ls if abs(l.x0 - l_ref) <= tol]
+        if len(body) < 2:
+            body = [l.x1 for l in ls]
+        try:
+            edge = float(np.percentile(body, 75))
+        except Exception:
+            edge = float(max(body))
+        out[key] = edge
+        out.setdefault(key[0], edge)
     return out
 
 
@@ -1366,13 +1428,17 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
     # 每页自己的排版众数；样本不足的页不在表内，自动回退全局中位行高。
     # 回退值换算成"行距众数"口径，等价于老代码的 pitch_ratio < 1.65。
     typo = _page_typography(usable, median_height)
+    right_edge = _right_edge_map(usable)
     blocks: List[Block] = []
     cur: List[Line] = []
 
     def flush():
         if not cur:
             return
-        txt = "".join(x.text.strip() for x in cur)
+        if para_rules is not None:
+            txt = para_rules.clean_cjk_spaces(para_rules.join_parts([x.text for x in cur]))
+        else:
+            txt = "".join(x.text.strip() for x in cur)
         if txt:
             hs = [x.y1 - x.y0 for x in cur]
             blocks.append(Block(cur[0].y0, "para", txt, page=cur[0].page,
@@ -1404,16 +1470,29 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
             left_base = cur[0].x0
         pitch_ratio = (ln.y0 - prev.y0) / max(1.0, pitch_base)
         h_ov = _h_overlap_ratio(ln, prev)
-        indent = ln.x0 - left_base
-        indented = indent > max(12.0, h_base * 0.9)
+        # 同一视觉行（基线几乎相同）上的两块，多半是"标签 + 右对齐取值"，
+        # 左右并排但横向不重叠，按断行判据会被拆成两段——这里直接认成一段。
+        same_row = abs(ln.y0 - prev.y0) <= max(6.0, median_height * 0.45)
+        # 缩进判据改用**相对上一行**的位移：表单类版面的续行停在取值列上，
+        # 拿页左边界比会误判成"缩进=新段"（实测备案号被拆成两段）。
+        dx = ln.x0 - prev.x0
+        tol = max(12.0, h_base * 0.55)
+        deep_indent = dx > max(24.0, h_base * 0.9)
         # 行距众数口径下 @1.35 ≈ 老口径 @1.65（pitch≈1.22×行高）；
         # 回退页的 pitch_base 已按老口径放大，故两者共用同一阈值。
         close = pitch_ratio < 1.35
         aligned = h_ov >= 0.55
-        # 同一视觉行（基线几乎相同）上的两块，多半是"标签 + 右对齐取值"，
-        # 左右并排但横向不重叠，按断行判据会被拆成两段——这里直接认成一段。
-        same_row = abs(ln.y0 - prev.y0) <= max(6.0, median_height * 0.45)
-        if same_page and same_col and (same_row or (close and aligned and not indented)):
+        geo = same_page and same_col and (close and aligned and not deep_indent)
+        re = right_edge.get((prev.page, prev.col), right_edge.get(prev.page))
+        ragged = para_rules.ragged_ratio(prev.x1, re) if (para_rules and re) else 1.0
+        if para_rules is not None:
+            merge = para_rules.should_merge(
+                prev, ln, geo, same_row=(same_row and same_col),
+                pitch_ratio=pitch_ratio, prev_ragged=ragged, cur_dx=dx,
+                tol=tol, same_page=same_page)
+        else:
+            merge = same_page and same_col and (same_row or geo)
+        if merge:
             cur.append(ln)
         else:
             flush()
@@ -1424,52 +1503,25 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
 
 # ----------------------------------------------------------------------------- word output
 def write_docx(blocks: List[Block], out_path: str) -> None:
+    """按定稿版式口径生成 .docx（规格见 docx_style.py）。
+
+    口径要点：A4 + 四边 20mm、无页码；正文四号宋体 + 西文 Times New Roman、
+    两端对齐、首行缩进 2 字符、段前段后 0、行距固定值 21 磅；标题三级分级；
+    表格 Table Grid 无底纹、表内小四居中；插图居中。
+    """
     from docx import Document
-    from docx.shared import Pt, RGBColor
-    from docx.oxml.ns import qn
-
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
     doc = Document()
-    st = doc.styles["Normal"]
-    st.font.name = "宋体"
-    st.font.size = Pt(10.5)
-    try:
-        st._element.rPr.rFonts.set(qn("w:eastAsia"), "宋体")
-    except Exception:
-        pass
-
-    # 标题样式：Word 默认 Heading 是蓝色西文字体，中文技术文档里很违和，
-    # 统一改成黑色黑体，并留出段前段后间距，导航窗格仍能识别层级。
-    h_size = {1: 16.0, 2: 14.0, 3: 12.5, 4: 11.5}
-    for lv in (1, 2, 3, 4):
-        try:
-            hs = doc.styles[f"Heading {lv}"]
-        except KeyError:
-            continue
-        hs.font.name = "黑体"
-        hs.font.size = Pt(h_size[lv])
-        hs.font.bold = True
-        hs.font.color.rgb = RGBColor(0, 0, 0)
-        try:
-            hs._element.rPr.rFonts.set(qn("w:eastAsia"), "黑体")
-            hs.paragraph_format.space_before = Pt(10 if lv <= 2 else 6)
-            hs.paragraph_format.space_after = Pt(6 if lv <= 2 else 3)
-            hs.paragraph_format.first_line_indent = Pt(0)
-        except Exception:
-            pass
+    if docx_style is not None:
+        docx_style.apply_page(doc)
+        docx_style.apply_styles(doc)
 
     for b in blocks:
         if b.kind == "para" and b.text:
-            if b.level:
-                p = doc.add_paragraph(b.text, style=f"Heading {b.level}")
-                for r in p.runs:
-                    r.font.name = "黑体"
-                    r.font.size = Pt(h_size.get(b.level, 11.5))
-                    r.font.bold = True
-                    r.font.color.rgb = RGBColor(0, 0, 0)
-                    try:
-                        r._element.rPr.rFonts.set(qn("w:eastAsia"), "黑体")
-                    except Exception:
-                        pass
+            if b.level and docx_style is not None:
+                docx_style.add_heading(doc, b.text, b.level)
+            elif docx_style is not None:
+                docx_style.add_body(doc, b.text)
             else:
                 doc.add_paragraph(b.text)
         elif b.kind == "table" and b.rows:
@@ -1478,25 +1530,34 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
             if ncol == 0 or nrow == 0:
                 continue
             tbl = doc.add_table(rows=nrow, cols=ncol)
-            tbl.style = "Table Grid"
             for ri, row in enumerate(b.rows):
                 for ci in range(ncol):
                     val = row[ci] if ci < len(row) else ""
                     tbl.cell(ri, ci).text = val
-            doc.add_paragraph()
+            if docx_style is not None:
+                docx_style.style_table(tbl)
+            else:
+                tbl.style = "Table Grid"
+            gap = doc.add_paragraph()
+            if docx_style is not None:
+                docx_style.fmt_para(gap)
         elif b.kind == "figure" and b.img and os.path.isfile(b.img):
             # 复杂图形（流程图/示意图）：截图原样插入对应阅读顺序位置，
-            # 宽度按原图占页宽比例缩放，最多占满正文宽度。
+            # 宽度按原图占页宽比例缩放，最多占满正文宽度（A4 正文宽 170mm）。
             try:
                 from docx.shared import Inches
                 w_in = 6.0
                 if b.x0 and b.x1 and b.x1 > b.x0:
-                    # canonical 300dpi px -> inch
                     w_in = min(6.0, max(1.5, (b.x1 - b.x0) / 300.0))
                 p = doc.add_paragraph()
-                p.alignment = 1  # center
+                if docx_style is not None:
+                    docx_style.fmt_para(p, WD_ALIGN_PARAGRAPH.CENTER)
+                else:
+                    p.alignment = 1
                 p.add_run().add_picture(b.img, width=Inches(w_in))
-                doc.add_paragraph()
+                gap = doc.add_paragraph()
+                if docx_style is not None:
+                    docx_style.fmt_para(gap)
             except Exception:
                 pass
     doc.save(out_path)
