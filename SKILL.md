@@ -4,7 +4,7 @@ description: 把 PDF（扫描图片型 / 文字型 / 混合型）一键转换为
 agent_created: true
 ---
 
-# PDF → Word（本地全链路 · 强制 OCR · 交付必校验）
+# 文从字顺 · PDF → Word（本地全链路 · 强制 OCR · 交付必校验）
 
 ## 用途
 

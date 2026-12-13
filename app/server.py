@@ -765,7 +765,7 @@ def main():
     httpd.daemon_threads = True
     url = f"http://{args.host}:{args.port}/"
     print("=" * 58)
-    print("  PDF → Word 本地工作台")
+    print("  文从字顺 · PDF 转 Word 本地工作台")
     print(f"  地址:  {url}")
     print(f"  引擎:  {_py()}")
     print(f"  任务:  {WORK_DIR}")
