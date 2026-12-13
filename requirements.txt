@@ -1,0 +1,11 @@
+# 转换引擎依赖（CPU 即可，无需 GPU）
+# 版本下限按 2026-12 实测通过的组合标注
+
+pymupdf>=1.24          # 1.28.2 实测：渲染 / 文字层检测 / 隐藏文字扫描
+python-docx>=1.1       # 1.2.0 实测：成稿渲染
+numpy>=1.24,<3          # 2.5.4 实测
+opencv-python>=4.8     # 5.1.0 实测：投影法找线、去底色
+lxml>=5.0              # 6.2.1 实测：docx 底层
+rapidocr>=3.4          # 3.10.0 实测，PP-OCRv6 medium
+rapid-table>=3.0       # 3.0.2 实测，SLANetPlus 表格结构
+onnxruntime>=1.17      # 1.31.0 实测

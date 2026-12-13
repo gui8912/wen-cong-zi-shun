@@ -1,0 +1,792 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PDF → Word 工作台</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#151a22; --panel2:#1a2029; --line:#242c38;
+    --text:#e7ebf2; --dim:#8b95a5; --dim2:#657084;
+    --accent:#4f8cff; --accent2:#22c9a0; --warn:#eab308; --bad:#ef5b5b;
+    --r:12px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font:14px/1.6 "Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  button,input,select,textarea{font:inherit;color:inherit}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:#2b3440;border-radius:6px}
+  ::-webkit-scrollbar-track{background:transparent}
+
+  /* ---------- header ---------- */
+  header{
+    height:56px;display:flex;align-items:center;gap:14px;padding:0 18px;
+    border-bottom:1px solid var(--line);background:linear-gradient(180deg,#141a22,#101419);
+    position:sticky;top:0;z-index:20;
+  }
+  .logo{display:flex;align-items:center;gap:9px;font-weight:600;letter-spacing:.3px}
+  .logo .mark{
+    width:26px;height:26px;border-radius:7px;display:grid;place-items:center;
+    background:linear-gradient(135deg,#3f7dff,#22c9a0);color:#06121a;font-size:12px;font-weight:800;
+  }
+  .logo small{color:var(--dim);font-weight:400;font-size:12px;margin-left:2px}
+  .grow{flex:1}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--line);
+    border-radius:999px;font-size:12px;color:var(--dim);background:var(--panel);
+  }
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--dim2)}
+  .dot.ok{background:var(--accent2);box-shadow:0 0 8px rgba(34,201,160,.7)}
+  .dot.bad{background:var(--bad)}
+
+  /* ---------- layout ---------- */
+  main{
+    display:grid;grid-template-columns:352px minmax(0,1fr);
+    height:calc(100% - 56px);
+  }
+  .side{border-right:1px solid var(--line);overflow:auto;padding:16px;background:#10151c}
+  .stage{overflow:auto;padding:18px 20px}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px}
+  .card+.card{margin-top:12px}
+  .card h3{margin:0 0 10px;font-size:13px;color:var(--dim);font-weight:600;letter-spacing:.4px}
+
+  /* ---------- dropzone ---------- */
+  .drop{
+    border:1.5px dashed #2f3a49;border-radius:var(--r);padding:22px 14px;text-align:center;
+    cursor:pointer;transition:.16s;background:linear-gradient(180deg,#161c25,#131920);
+  }
+  .drop:hover,.drop.hover{border-color:var(--accent);background:#17202c}
+  .drop svg{opacity:.8}
+  .drop .t{margin-top:8px;font-weight:600}
+  .drop .s{color:var(--dim2);font-size:12px;margin-top:2px}
+  .file{
+    display:none;align-items:center;gap:10px;background:#131a23;border:1px solid var(--line);
+    border-radius:10px;padding:10px 12px;margin-top:10px;
+  }
+  .file.show{display:flex}
+  .file .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+  .file .meta{color:var(--dim2);font-size:12px}
+
+  /* ---------- form ---------- */
+  label.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;font-size:13px;color:#c7d0dc}
+  label.row>span:first-child{color:var(--dim)}
+  select,input[type=text]{
+    background:#0f141b;border:1px solid var(--line);border-radius:8px;padding:5px 8px;
+    color:var(--text);min-width:0;outline:none;
+  }
+  select:focus,input[type=text]:focus{border-color:var(--accent)}
+  input[type=text]{width:130px}
+  .switch{position:relative;width:38px;height:21px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .switch i{
+    position:absolute;inset:0;background:#2a3340;border-radius:999px;transition:.18s;cursor:pointer;
+  }
+  .switch i:after{
+    content:"";position:absolute;width:15px;height:15px;border-radius:50%;background:#8e9aab;
+    top:3px;left:3px;transition:.18s;
+  }
+  .switch input:checked+i{background:rgba(79,140,255,.35)}
+  .switch input:checked+i:after{transform:translateX(17px);background:var(--accent)}
+  .hint{color:var(--dim2);font-size:11.5px;line-height:1.5;margin-top:4px}
+
+  .btn{
+    width:100%;margin-top:14px;padding:10px 14px;border-radius:10px;border:1px solid transparent;
+    background:var(--accent);color:#08111c;font-weight:700;cursor:pointer;transition:.16s;
+  }
+  .btn:hover{filter:brightness(1.08)}
+  .btn:disabled{background:#2a3340;color:#6b7686;cursor:not-allowed}
+  .btn.ghost{background:#1b222c;border-color:var(--line);color:var(--text);font-weight:500;width:auto;margin:0}
+  .btn.ghost:hover{border-color:#3a4657;background:#202835}
+  .btn.danger{background:#2a1c1f;border-color:#4a2a2f;color:#f2a3a3;font-weight:500;width:auto;margin:0}
+
+  /* ---------- job list ---------- */
+  .list-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+  .list-head h2{margin:0;font-size:15px;font-weight:600}
+  .count{color:var(--dim2);font-size:12px}
+  .job{
+    display:grid;grid-template-columns:1fr auto;gap:6px 10px;padding:12px;border:1px solid var(--line);
+    border-radius:11px;background:var(--panel);cursor:pointer;transition:.14s;margin-bottom:9px;
+  }
+  .job:hover{border-color:#354254;background:#182029}
+  .job.sel{border-color:var(--accent);background:#16202e}
+  .job .nm{font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .job .sub{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim2)}
+  .tag{padding:1px 7px;border-radius:6px;font-size:11.5px;border:1px solid var(--line);color:var(--dim)}
+  .tag.done{color:#7ee0c0;border-color:#1f4a3f;background:#12241f}
+  .tag.running{color:#9dc0ff;border-color:#26406b;background:#131c2b}
+  .tag.error,.tag.canceled{color:#f2a3a3;border-color:#4a2a2f;background:#241a1c}
+  .bar{grid-column:1/-1;height:3px;background:#222a36;border-radius:2px;overflow:hidden}
+  .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3f7dff,#22c9a0);transition:width .4s}
+  .empty{color:var(--dim2);text-align:center;padding:44px 10px;font-size:13px;line-height:1.9}
+
+  /* ---------- detail ---------- */
+  .det-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px}
+  .det-head h2{margin:0;font-size:17px;font-weight:600;word-break:break-all}
+  .det-head .m{color:var(--dim2);font-size:12.5px;margin-top:3px}
+  .back{margin-top:2px}
+
+  .prog{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
+  .prog .top{display:flex;align-items:baseline;gap:10px;margin-bottom:9px}
+  .prog .st{font-weight:600}
+  .prog .pct{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--dim);font-size:13px}
+  .track{height:6px;background:#1e2530;border-radius:3px;overflow:hidden}
+  .track>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3f7dff,#22c9a0);transition:width .5s}
+  .steps{display:flex;gap:6px;margin-top:11px;flex-wrap:wrap}
+  .step{font-size:11.5px;color:var(--dim2);padding:2px 8px;border:1px solid var(--line);border-radius:6px}
+  .step.act{color:#bcd4ff;border-color:#2f4a78;background:#141d2a}
+  .step.ok{color:#7ee0c0;border-color:#1f4a3f}
+
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-top:12px}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px}
+  .kpi .v{font-size:21px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.4px}
+  .kpi .k{color:var(--dim2);font-size:11.5px;margin-top:1px}
+  .kpi.warn .v{color:var(--warn)} .kpi.bad .v{color:var(--bad)} .kpi.ok .v{color:var(--accent2)}
+
+  .tabs{display:flex;gap:4px;margin:18px 0 12px;border-bottom:1px solid var(--line)}
+  .tab{padding:7px 13px;font-size:13px;color:var(--dim);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+  .tab.on{color:var(--text);border-color:var(--accent)}
+  .pane{display:none}.pane.on{display:block}
+
+  .issues{display:flex;flex-direction:column;gap:8px}
+  .issue{background:#1b1710;border:1px solid #3d3218;border-left:3px solid var(--warn);border-radius:8px;padding:10px 12px}
+  .issue.bad{background:#1d1416;border-color:#4a2a2f;border-left-color:var(--bad)}
+  .issue b{display:block;font-size:12.5px;color:#f0d089;margin-bottom:2px}
+  .issue.bad b{color:#f2a3a3}
+  .issue span{font-size:12px;color:#a8b1c0;word-break:break-all}
+  .clean{background:#12211c;border:1px solid #1f4a3f;border-radius:8px;padding:10px 12px;color:#8fe3c8;font-size:12.5px}
+
+  .acts{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
+  .logbox{
+    background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:12px;
+    font:12px/1.65 "Cascadia Mono",Consolas,"Courier New",monospace;color:#9fb0c4;
+    height:340px;overflow:auto;white-space:pre-wrap;word-break:break-all;
+  }
+  .logbox .ln{opacity:.95}
+  .logbox .ln.pg{color:#cfe0ff}
+  .logbox .ln.err{color:#ff9a9a}
+
+  .doc{
+    background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:26px 30px;
+    max-height:520px;overflow:auto;font:15px/1.9 "SimSun","Songti SC",serif;
+  }
+  .doc p{margin:0 0 .55em;text-indent:2em}
+  .doc h1,.doc h2,.doc h3{text-indent:0;font-family:"Microsoft YaHei",sans-serif;margin:.9em 0 .5em}
+  .doc table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;font-family:"Microsoft YaHei",sans-serif}
+  .doc td,.doc th{border:1px solid #999;padding:5px 8px;text-indent:0}
+  .doc .tw{overflow:auto}
+
+  .pv{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:14px}
+  .pv .full{background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:10px;text-align:center}
+  .pv .full img{max-width:100%;border-radius:4px;box-shadow:0 6px 22px rgba(0,0,0,.5)}
+  .pagewrap{position:relative;display:inline-block;max-width:100%;line-height:0}
+  .pagewrap svg{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+  .ovlbar{display:flex;align-items:center;gap:12px;justify-content:center;flex-wrap:wrap;
+    margin:8px 0 2px;font-size:12px;color:var(--dim)}
+  .ovlbar label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
+  .ovlbar input{accent-color:var(--accent);margin:0}
+  .lg{display:inline-flex;align-items:center;gap:4px;color:var(--dim2)}
+  .lg i{width:9px;height:9px;border-radius:2px;display:inline-block}
+  .thumbs{display:flex;flex-direction:column;gap:6px;max-height:560px;overflow:auto;padding-right:2px}
+  .thumb{border:1px solid var(--line);border-radius:5px;overflow:hidden;cursor:pointer;opacity:.55;transition:.12s;background:#0c1015}
+  .thumb:hover{opacity:.9}
+  .thumb.on{opacity:1;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+  .thumb img{width:100%;display:block}
+  .pgnav{display:flex;align-items:center;gap:8px;justify-content:center;margin-top:10px}
+  .pgnav input{width:58px;text-align:center}
+  .pgnav .sm{font-size:12px;color:var(--dim2)}
+
+  .toast{
+    position:fixed;left:50%;bottom:26px;transform:translate(-50%,18px);opacity:0;
+    background:#1b2330;border:1px solid #33405a;color:#dbe4f2;padding:9px 16px;border-radius:9px;
+    font-size:13px;transition:.22s;z-index:99;pointer-events:none;
+  }
+  .toast.on{opacity:1;transform:translate(-50%,0)}
+  .toast.bad{border-color:#5a2b31;color:#ffb3b3}
+
+  @media (max-width:900px){
+    main{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+    .side{border-right:0;border-bottom:1px solid var(--line);max-height:46vh}
+    .pv{grid-template-columns:1fr}
+    .thumbs{flex-direction:row;max-height:none;overflow-x:auto}
+    .thumb{width:64px;flex:none}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">
+    <span class="mark">W</span>
+    <span>PDF → Word 工作台</span>
+    <small>强制 OCR · 全程本地</small>
+  </div>
+  <div class="grow"></div>
+  <span class="pill" id="enginePill"><i class="dot"></i><span>检测引擎…</span></span>
+  <span class="pill" id="workPill" title="任务目录">—</span>
+</header>
+
+<main>
+  <!-- ============ 左：上传与参数 ============ -->
+  <div class="side">
+    <div class="card">
+      <h3>1 · 选择文件</h3>
+      <div class="drop" id="drop">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6f7d90" stroke-width="1.6">
+          <path d="M12 16V4m0 0L8 8m4-4 4 4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke-linecap="round"/>
+        </svg>
+        <div class="t">拖入 PDF，或点击选择</div>
+        <div class="s">扫描件 / 图文 / 带问题文字层都可以</div>
+      </div>
+      <input type="file" id="file" accept="application/pdf,.pdf" hidden>
+      <div class="file" id="fileBox">
+        <div class="nm" id="fileName"></div>
+        <div class="meta" id="fileMeta"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>2 · 转换参数</h3>
+      <label class="row"><span>渲染 DPI</span>
+        <select id="dpi">
+          <option value="300" selected>300（标准）</option>
+          <option value="400">400（小字多）</option>
+          <option value="250">250（求快）</option>
+        </select>
+      </label>
+      <label class="row"><span>表格模式</span>
+        <select id="tableMode">
+          <option value="auto" selected>auto 自动</option>
+          <option value="full">full 整页当表</option>
+          <option value="none">none 不识别</option>
+        </select>
+      </label>
+      <label class="row"><span>整页表格页</span>
+        <input type="text" id="tablePages" placeholder="如 1,3-5">
+      </label>
+      <label class="row"><span>无线表重建</span>
+        <span class="switch"><input type="checkbox" id="borderless" checked><i></i></span>
+      </label>
+      <label class="row"><span>快 OCR（small 模型）</span>
+        <span class="switch"><input type="checkbox" id="fastOcr"><i></i></span>
+      </label>
+      <label class="row"><span>低置信页自动重跑</span>
+        <span class="switch"><input type="checkbox" id="retry" checked><i></i></span>
+      </label>
+      <label class="row"><span>逐行复核</span>
+        <select id="verify">
+          <option value="auto" selected>auto（只挑疑难页）</option>
+          <option value="all">all（全量，最慢）</option>
+          <option value="off">off 不做</option>
+        </select>
+      </label>
+      <div class="hint" id="optHint">2 列无线表需在「整页表格页」里指定页码。</div>
+      <button class="btn" id="go" disabled>开始转换</button>
+    </div>
+  </div>
+
+  <!-- ============ 右：列表 / 详情 ============ -->
+  <div class="stage" id="stage">
+    <div id="listView">
+      <div class="list-head">
+        <h2>任务</h2><span class="count" id="jobCount"></span>
+        <div class="grow"></div>
+        <button class="btn ghost" id="refresh">刷新</button>
+      </div>
+      <div id="jobs"></div>
+    </div>
+
+    <div id="detailView" style="display:none"></div>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, logs: [] };
+
+function toast(msg, bad) {
+  const t = $("#toast"); t.textContent = msg; t.className = "toast on" + (bad ? " bad" : "");
+  clearTimeout(t._h); t._h = setTimeout(() => (t.className = "toast"), 2600);
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(() => ({ ok: false, error: "响应解析失败" }));
+  if (!r.ok || j.ok === false) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+/* ---------------- 引擎与上传 ---------------- */
+async function health() {
+  try {
+    const h = await api("/api/health");
+    $("#enginePill").innerHTML = '<i class="dot ' + (h.engine ? "ok" : "bad") + '"></i><span>' +
+      (h.engine ? "OCR 引擎就绪" : "模型缺失") + "</span>";
+    $("#workPill").textContent = ":" + location.port;
+    $("#workPill").title = h.workdir;
+  } catch (e) {
+    $("#enginePill").innerHTML = '<i class="dot bad"></i><span>服务未响应</span>';
+  }
+}
+
+function bindDrop() {
+  const dz = $("#drop"), fi = $("#file");
+  dz.onclick = () => fi.click();
+  ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("hover"); }));
+  ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("hover"); }));
+  dz.addEventListener("drop", (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
+  fi.onchange = () => { if (fi.files[0]) upload(fi.files[0]); };
+}
+
+async function upload(file) {
+  if (!/\.pdf$/i.test(file.name)) return toast("只接受 PDF 文件", true);
+  const dz = $("#drop");
+  dz.innerHTML = '<div class="t">上传中…</div><div class="s">' + esc(file.name) + "</div>";
+  try {
+    const r = await fetch("/api/upload?name=" + encodeURIComponent(file.name), {
+      method: "POST", body: file, headers: { "Content-Type": "application/pdf" }
+    });
+    const j = await r.json();
+    if (!r.ok || !j.ok) throw new Error(j.error || "上传失败");
+    S.upload = j;
+    $("#fileName").textContent = j.filename;
+    $("#fileMeta").textContent = j.pages + " 页 · " + j.size;
+    $("#fileBox").classList.add("show");
+    $("#go").disabled = false;
+    toast("已就绪：" + j.pages + " 页");
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    dz.innerHTML = '<div class="t">拖入 PDF，或点击选择</div><div class="s">扫描件 / 图文 / 带问题文字层都可以</div>';
+  }
+}
+
+async function start() {
+  if (!S.upload) return;
+  const opts = {
+    dpi: +$("#dpi").value,
+    table_mode: $("#tableMode").value,
+    table_pages: $("#tablePages").value.trim(),
+    borderless: $("#borderless").checked,
+    fast_ocr: $("#fastOcr").checked,
+    retry: $("#retry").checked,
+    verify: $("#verify").value,
+  };
+  $("#go").disabled = true; $("#go").textContent = "创建任务…";
+  try {
+    const j = await api("/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ upload_id: S.upload.upload_id, filename: S.upload.filename, opts })
+    });
+    S.upload = null; $("#fileBox").classList.remove("show");
+    await loadJobs();
+    openJob(j.job.id);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    $("#go").textContent = "开始转换";
+  }
+}
+
+/* ---------------- 列表 ---------------- */
+async function loadJobs() {
+  try {
+    const r = await api("/api/jobs");
+    S.jobs = r.jobs;
+    renderJobs();
+    if (S.cur) {
+      const j = S.jobs.find((x) => x.id === S.cur.id);
+      if (j) { S.cur = j; paintLive(); }
+    }
+  } catch (e) { /* 服务刚起时会短暂失败 */ }
+}
+
+const STATUS_TXT = { queued: "排队", running: "转换中", done: "完成", error: "出错", canceled: "已取消" };
+
+function renderJobs() {
+  const host = $("#jobs");
+  $("#jobCount").textContent = S.jobs.length ? S.jobs.length + " 项" : "";
+  if (!S.jobs.length) {
+    host.innerHTML = '<div class="empty">还没有任务<br>从左侧选一个 PDF 开始</div>';
+    return;
+  }
+  host.innerHTML = "";
+  S.jobs.forEach((j) => {
+    const n = el("div", "job" + (S.cur && S.cur.id === j.id ? " sel" : ""));
+    n.onclick = () => openJob(j.id);
+    const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
+    n.innerHTML =
+      '<div class="nm">' + esc(j.filename) + "</div>" +
+      '<div style="text-align:right"><span class="tag ' + j.status + '">' + (STATUS_TXT[j.status] || j.status) + "</span></div>" +
+      '<div class="sub"><span>' + j.pages + " 页</span><span>·</span><span>" + esc(j.created) + "</span>" +
+      (j.elapsed ? "<span>·</span><span>" + j.elapsed + "s</span>" : "") +
+      (j.summary && j.summary.audit && j.summary.audit.issues && j.summary.audit.issues.length
+        ? '<span>·</span><span style="color:#eab308">' + j.summary.audit.issues.length + " 类疑点</span>" : "") +
+      "</div>" +
+      '<div class="bar"><i style="width:' + pct + '%"></i></div>';
+    host.appendChild(n);
+  });
+}
+
+/* ---------------- 详情 ---------------- */
+async function openJob(id) {
+  if (S.es) { S.es.close(); S.es = null; }
+  S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
+  S.tab = "overview"; S.page = 1; S.blocks = null; S.logs = [];
+  $("#listView").style.display = "none";
+  $("#detailView").style.display = "";
+  $("#detailView").innerHTML = '<div class="empty">载入中…</div>';
+  try {
+    const r = await api("/api/jobs/" + id);
+    S.cur = r.job; S.logs = (r.job.logs || []).slice(-400);
+    S.evCursor = r.events || 0;
+    S.page = 1; S.pages = r.job.pages || 0;
+    renderDetail();
+    if (S.cur.status === "running" || S.cur.status === "queued") attach();
+  } catch (e) {
+    $("#detailView").innerHTML = '<div class="empty">任务读取失败：' + esc(e.message) + "</div>";
+  }
+}
+
+function backToList() {
+  if (S.es) { S.es.close(); S.es = null; }
+  S.cur = null;
+  $("#detailView").style.display = "none";
+  $("#listView").style.display = "";
+  renderJobs();
+}
+
+function stepClass(name) {
+  const st = S.cur.stage || "";
+  const order = ["识别与还原", "交付前自检", "逐行复核"];
+  const idx = order.findIndex((o) => st.indexOf(o) === 0);
+  const me = order.indexOf(name);
+  if (indexOfSafe(st, name) >= 0 && (S.cur.status === "running")) return "step act";
+  if (idx > me) return "step ok";
+  if (S.cur.status === "done") return "step ok";
+  return "step";
+}
+function indexOfSafe(s, sub) { return s.indexOf(sub); }
+
+function renderDetail() {
+  const j = S.cur;
+  const a = (j.summary && j.summary.audit) || null;
+  const v = (j.summary && j.summary.verify) || null;
+  const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
+  const showProg = j.status === "running" || j.status === "queued";
+
+  let kpis = "";
+  if (a) {
+    const issues = (a.issues || []).length;
+    kpis = '<div class="grid">' +
+      kpi(a.pages, "页") + kpi(a.paragraphs, "正文段") + kpi(a.tables, "表格") +
+      kpi(a.headings || 0, "标题") +
+      '<div class="kpi ' + (issues ? "warn" : "ok") + '"><div class="v">' + issues + '</div><div class="k">疑点类别</div></div>' +
+      (v ? '<div class="kpi ' + (v.doubts ? "warn" : "ok") + '"><div class="v">' + v.doubts + '</div><div class="k">存疑行</div></div>' : "") +
+      (a.hidden && a.hidden.length ? '<div class="kpi bad"><div class="v">' + a.hidden.length + '</div><div class="k">隐藏文字</div></div>' : "") +
+      (a.injections && a.injections.length ? '<div class="kpi bad"><div class="v">' + a.injections.length + '</div><div class="k">注入文本</div></div>' : "") +
+      "</div>";
+  }
+
+  const body =
+    '<div class="det-head">' +
+      '<button class="btn ghost back" id="backBtn">← 返回</button>' +
+      '<div style="min-width:0"><h2>' + esc(j.filename) + '</h2>' +
+      '<div class="m">' + j.pages + " 页 · " + esc(j.created) + " · 用时 " + (j.elapsed || 0) + "s" +
+      " · DPI " + ((j.opts && j.opts.dpi) || 300) + " · 表格 " + ((j.opts && j.opts.table_mode) || "auto") +
+      " · 复核 " + ((j.opts && j.opts.verify) || "auto") + "</div></div>" +
+      '<div class="grow"></div>' +
+      '<span class="tag ' + j.status + '">' + (STATUS_TXT[j.status] || j.status) + "</span>" +
+    "</div>" +
+    (showProg ? '<div class="prog"><div class="top"><span class="st" id="stageTxt">' + esc(j.stage) + '</span>' +
+      '<span class="pct" id="pctTxt">' + pct + '%</span></div>' +
+      '<div class="track"><i id="trackFill" style="width:' + pct + '%"></i></div>' +
+      '<div class="steps" id="steps">' +
+      ["识别与还原", "交付前自检", "逐行复核"].map((s) => '<span class="' + stepClass(s) + '">' + s + "</span>").join("") +
+      "</div></div>" : "") +
+    (j.status === "error" ? '<div class="card" style="border-color:#4a2a2f;background:#1d1416;margin-top:12px">' +
+      '<b style="color:#ffb3b3">转换失败</b><div style="color:#c8a0a0;font-size:12.5px;margin-top:4px">' +
+      esc(j.error || "未知错误") + "</div></div>" : "") +
+    kpis +
+    '<div class="tabs">' +
+      tab("overview", "自检结果") + tab("docx", "成稿预览") + tab("pages", "逐页对照") + tab("log", "运行日志") +
+    "</div>" +
+    '<div class="pane on" id="pane-overview"></div>' +
+    '<div class="pane" id="pane-docx"><div class="empty">按「成稿预览」加载</div></div>' +
+    '<div class="pane" id="pane-pages"><div class="empty">按「逐页对照」加载</div></div>' +
+    '<div class="pane" id="pane-log"><div class="logbox" id="logBox"></div></div>';
+
+  $("#detailView").innerHTML = body;
+  $("#backBtn").onclick = backToList;
+  document.querySelectorAll(".tab").forEach((t) => t.onclick = () => switchTab(t.dataset.k));
+  renderOverview();
+  renderLog();
+  switchTab(S.tab, true);
+}
+
+function kpi(v, k) { return '<div class="kpi"><div class="v">' + v + '</div><div class="k">' + k + "</div></div>"; }
+function tab(k, label) {
+  return '<div class="tab' + (S.tab === k ? " on" : "") + '" data-k="' + k + '">' + label + "</div>";
+}
+
+function renderOverview() {
+  const host = $("#pane-overview");
+  if (!host) return;
+  const j = S.cur, a = (j.summary && j.summary.audit) || null;
+  if (!a) {
+    host.innerHTML = '<div class="empty">' + (j.status === "done" ? "本次任务未产生自检数据" : "自检尚未开始") + "</div>";
+    return;
+  }
+  let h = "";
+  if (!(a.issues || []).length) {
+    h += '<div class="clean">未发现明显疑点。安全扫描：' +
+      (a.hidden && a.hidden.length ? "隐藏文字 " + a.hidden.length + " 处" : "未发现隐藏文字层") + "；" +
+      (a.injections && a.injections.length ? "注入文本 " + a.injections.length + " 处" : "未检出提示注入") + "。</div>";
+  } else {
+    h += '<div class="issues">';
+    a.issues.forEach((it) => {
+      h += '<div class="issue"><b>' + esc(it.title) + "</b><span>" + esc(it.detail) + "</span></div>";
+    });
+    h += "</div>";
+  }
+  if (a.hidden && a.hidden.length) {
+    h += '<div class="issue bad" style="margin-top:10px"><b>该 PDF 的文字层含隐藏内容</b><span>' +
+      a.hidden.slice(0, 6).map((x) => "第 " + x.page + " 页：" + esc((x.text || "").slice(0, 40)) + "（" + esc(x.reason) + "）").join("<br>") +
+      '<br><span style="color:#8b95a5">本流水线强制 OCR、从不读文字层，这些内容不会进交付件；但文件被改过，建议向来源核实。</span></span></div>';
+  }
+  if (a.injections && a.injections.length) {
+    h += '<div class="issue bad" style="margin-top:10px"><b>检出疑似提示注入文本（已原样保留，未执行）</b><span>' +
+      a.injections.slice(0, 6).map((x) => esc(x.pattern) + "：" + esc((x.text || "").slice(0, 50))).join("<br>") + "</span></div>";
+  }
+  const v = (j.summary && j.summary.verify) || null;
+  if (v) h += '<div class="hint" style="margin-top:10px">逐行复核：页 ' + esc(v.pages || "全部") + "，存疑 " + v.doubts + " 处。</div>";
+
+  h += '<div class="acts">' +
+    (j.has_docx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/docx" download>下载 Word</a>' : "") +
+    (j.has_report ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/report" download>自检报告</a>' : "") +
+    (j.has_doubts ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/doubts" download>存疑清单</a>' : "") +
+    '<button class="btn ghost" id="openDir">打开所在文件夹</button>' +
+    '<button class="btn ghost" id="retryBtn">按新参数重跑</button>' +
+    (j.status === "running" ? '<button class="btn danger" id="cancelBtn">取消</button>' : "") +
+    "</div>";
+  host.innerHTML = h;
+  const od = $("#openDir");
+  if (od) od.onclick = () => api("/api/jobs/" + j.id + "/open", { method: "POST" }).catch((e) => toast(e.message, true));
+  const rb = $("#retryBtn");
+  if (rb) rb.onclick = async () => {
+    const opts = {
+      dpi: +$("#dpi").value, table_mode: $("#tableMode").value, table_pages: $("#tablePages").value.trim(),
+      borderless: $("#borderless").checked, fast_ocr: $("#fastOcr").checked,
+      retry: $("#retry").checked, verify: $("#verify").value
+    };
+    try {
+      const r = await api("/api/jobs/" + j.id + "/retry", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ opts })
+      });
+      await loadJobs(); openJob(r.job.id);
+    } catch (e) { toast(e.message, true); }
+  };
+  const cb = $("#cancelBtn");
+  if (cb) cb.onclick = () => api("/api/jobs/" + j.id + "/cancel", { method: "POST" }).then(() => toast("已请求取消")).catch((e) => toast(e.message, true));
+}
+
+function renderLog() {
+  const box = $("#logBox");
+  if (!box) return;
+  box.innerHTML = S.logs.slice(-260).map((l) =>
+    '<div class="ln' + (/^\[page/.test(l) ? " pg" : "") + (/error|ERROR|Traceback|失败/.test(l) ? " err" : "") + '">' + esc(l) + "</div>"
+  ).join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+async function switchTab(k, silent) {
+  S.tab = k;
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.k === k));
+  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + k));
+  if (k === "docx") await loadDocx();
+  if (k === "pages") loadPages();
+}
+
+async function loadDocx() {
+  const host = $("#pane-docx");
+  if (!host || S.blocks) { if (S.blocks) paintBlocks(); return; }
+  if (!S.cur.has_docx) { host.innerHTML = '<div class="empty">成稿尚未生成</div>'; return; }
+  host.innerHTML = '<div class="empty">加载成稿…</div>';
+  try {
+    const r = await api("/api/jobs/" + S.cur.id + "/docx-blocks");
+    S.blocks = r.blocks; paintBlocks();
+  } catch (e) { host.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
+}
+
+function paintBlocks() {
+  const host = $("#pane-docx");
+  if (!host) return;
+  let h = '<div class="doc">';
+  S.blocks.forEach((b) => {
+    if (b.kind === "table") {
+      h += '<div class="tw"><table>' + b.rows.map((r) =>
+        "<tr>" + r.map((c) => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</table></div>";
+    } else if (b.kind === "h") {
+      h += "<h3>" + esc(b.text) + "</h3>";
+    } else {
+      h += "<p>" + esc(b.text) + "</p>";
+    }
+  });
+  h += "</div>";
+  host.innerHTML = h;
+}
+
+function loadPages() {
+  const host = $("#pane-pages");
+  if (!host) return;
+  if (!S.pages) { host.innerHTML = '<div class="empty">页数未知</div>'; return; }
+  const thumbs = Array.from({ length: Math.min(S.pages, 200) }, (_, i) =>
+    '<div class="thumb' + (i + 1 === S.page ? " on" : "") + '" data-p="' + (i + 1) + '">' +
+    '<img loading="lazy" src="/api/jobs/' + S.cur.id + "/page/" + (i + 1) + '"></div>').join("");
+  host.innerHTML =
+    '<div class="ovlbar">' +
+      '<label><input type="checkbox" id="ovLine" checked> 文字行</label>' +
+      '<label><input type="checkbox" id="ovTable" checked> 表格框</label>' +
+      '<label><input type="checkbox" id="ovOnly"> 只看异常</label>' +
+      '<span class="lg"><i style="background:#ef5b5b"></i>丢弃(页眉页码)</span>' +
+      '<span class="lg"><i style="background:#eab308"></i>低置信</span>' +
+      '<span class="lg"><i style="background:#22c9a0"></i>表格</span>' +
+    "</div>" +
+    '<div class="pv"><div><div class="full"><div class="pagewrap">' +
+    '<img id="bigPage" src="/api/jobs/' + S.cur.id + "/page/" + S.page + '">' +
+    '<svg id="ovl" preserveAspectRatio="none"></svg></div></div>' +
+    '<div class="pgnav"><button class="btn ghost" id="pvPrev">上一页</button>' +
+    '<input type="text" id="pvNum" value="' + S.page + '"><span class="sm">/ ' + S.pages + '</span>' +
+    '<button class="btn ghost" id="pvNext">下一页</button></div></div>' +
+    '<div class="thumbs" id="thumbs">' + thumbs + "</div></div>";
+  const go = (p) => {
+    p = Math.max(1, Math.min(S.pages, p));
+    S.page = p;
+    $("#bigPage").src = "/api/jobs/" + S.cur.id + "/page/" + p;
+    $("#pvNum").value = p;
+    document.querySelectorAll(".thumb").forEach((t) => t.classList.toggle("on", +t.dataset.p === p));
+    const on = document.querySelector('.thumb[data-p="' + p + '"]');
+    if (on) on.scrollIntoView({ block: "nearest" });
+    drawOverlay();
+  };
+  document.querySelectorAll(".thumb").forEach((t) => t.onclick = () => go(+t.dataset.p));
+  $("#pvPrev").onclick = () => go(S.page - 1);
+  $("#pvNext").onclick = () => go(S.page + 1);
+  $("#pvNum").onchange = (e) => go(+e.target.value || 1);
+  ["ovLine", "ovTable", "ovOnly"].forEach((id) => { $("#" + id).onchange = drawOverlay; });
+  drawOverlay();
+}
+
+/* 识别框叠加：坐标来自底稿 base.json（canonical 300dpi 像素），可直接当 viewBox 用 */
+async function drawOverlay() {
+  const svg = $("#ovl");
+  if (!svg || !S.cur) return;
+  const id = S.cur.id, page = S.page;
+  let d;
+  try { d = await api("/api/jobs/" + id + "/layout/" + page); }
+  catch (e) { svg.innerHTML = ""; return; }
+  if (S.page !== page || S.cur.id !== id) return;   // 翻页太快，丢弃过期响应
+  const showLine = $("#ovLine") && $("#ovLine").checked;
+  const showTable = $("#ovTable") && $("#ovTable").checked;
+  const onlyOdd = $("#ovOnly") && $("#ovOnly").checked;
+  svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
+  let h = "";
+  if (showTable) {
+    d.tables.forEach((t) => {
+      if (!t.box) return;
+      const [x0, y0, x1, y1] = t.box;
+      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+        '" height="' + Math.max(1, y1 - y0) + '" fill="none" stroke="#22c9a0" stroke-width="2" ' +
+        'vector-effect="non-scaling-stroke" opacity="0.95"/>';
+    });
+  }
+  if (showLine) {
+    d.lines.forEach((l) => {
+      if (!l.box) return;
+      const [x0, y0, x1, y1] = l.box;
+      const low = l.score != null && l.score < 0.9;
+      if (onlyOdd && !l.dropped && !low) return;
+      const stroke = l.dropped ? "#ef5b5b" : (low ? "#eab308" : "#4f8cff");
+      const w = l.dropped ? 2 : (low ? 1.6 : 1);
+      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+        '" height="' + Math.max(1, y1 - y0) + '" fill="' + (l.dropped ? "rgba(239,91,91,.12)" : "none") +
+        '" stroke="' + stroke + '" stroke-width="' + w + '" vector-effect="non-scaling-stroke" opacity="' +
+        (l.dropped ? 0.95 : 0.75) + '"/>';
+    });
+  }
+  svg.innerHTML = h;
+}
+
+/* ---------------- 实时 ---------------- */
+function attach() {
+  if (S.es) S.es.close();
+  const id = S.cur.id;
+  const es = new EventSource("/api/jobs/" + id + "/events?from=" + (S.evCursor || 0));
+  S.es = es;
+  es.onmessage = (e) => {
+    let ev; try { ev = JSON.parse(e.data); } catch (_) { return; }
+    if (ev.kind === "log") {
+      S.logs.push(ev.text);
+      if (S.logs.length > 1500) S.logs.splice(0, 500);
+      if (S.tab === "log") renderLog();
+    } else if (ev.kind === "stage") {
+      S.cur.stage = ev.stage; S.cur.progress = ev.progress; paintLive();
+    } else if (ev.kind === "audit") {
+      S.cur.summary = S.cur.summary || {}; S.cur.summary.audit = ev.data;
+      renderDetail();
+    } else if (ev.kind === "verify") {
+      S.cur.summary = S.cur.summary || {}; S.cur.summary.verify = ev.data;
+    } else if (ev.kind === "status") {
+      S.cur.status = ev.status;
+      if (ev.elapsed) S.cur.elapsed = ev.elapsed;
+      if (ev.error) S.cur.error = ev.error;
+      if (ev.status !== "running") {
+        es.close(); S.es = null;
+        setTimeout(async () => { await loadJobs(); openJob(id); }, 300);
+      }
+    }
+  };
+  es.onerror = () => { /* 浏览器会自动重连；任务结束后服务端关闭流 */ };
+}
+
+function paintLive() {
+  const j = S.cur;
+  if (!j) return;
+  const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
+  const st = $("#stageTxt"), pc = $("#pctTxt"), fill = $("#trackFill");
+  if (st) st.textContent = j.stage || "";
+  if (pc) pc.textContent = pct + "%";
+  if (fill) fill.style.width = pct + "%";
+  const steps = $("#steps");
+  if (steps) {
+    const order = ["识别与还原", "交付前自检", "逐行复核"];
+    const cur = order.findIndex((o) => (j.stage || "").indexOf(o) === 0);
+    steps.innerHTML = order.map((s, i) =>
+      '<span class="step' + (i === cur ? " act" : (i < cur ? " ok" : "")) + '">' + s + "</span>").join("");
+  }
+  const card = S.jobs.find((x) => x.id === j.id);
+  if (card) { card.progress = pct; card.stage = j.stage; card.status = j.status; }
+}
+
+/* ---------------- 启动 ---------------- */
+$("#go").onclick = start;
+$("#refresh").onclick = async () => { await loadJobs(); toast("已刷新"); };
+bindDrop();
+health();
+loadJobs();
+setInterval(() => { if (!S.cur) loadJobs(); }, 4000);
+window.addEventListener("beforeunload", () => { if (S.es) S.es.close(); });
+</script>
+</body>
+</html>

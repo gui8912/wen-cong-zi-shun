@@ -1,0 +1,784 @@
+# -*- coding: utf-8 -*-
+"""
+PDF → Word 本地工作台（零依赖 · Python 标准库 · 全程本地）
+
+为什么有这个：命令行跑一次会散落一堆中间文件（base.json / report.md / doubts.md / pages/*.png），
+用户分不清哪个是交付件。改成"一个网页应用"：上传 → 看进度 → 看自检结果 → 下载 docx，
+中间文件全部关进 work/<任务id>/ 里，界面上只暴露成稿与两份报告。
+
+启动：
+    python app\server.py [--port 9800] [--open]
+    （解释器不在 PATH 时，用环境变量 PDF2WORD_PYTHON 指定）
+
+不依赖 fastapi/flask；只依赖引擎目录里的 pymupdf/python-docx（与转换脚本同一套环境）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_DIR = os.path.dirname(APP_DIR)
+SCRIPTS = os.path.join(SKILL_DIR, "scripts")
+WEB_DIR = os.path.join(APP_DIR, "web")
+WORK_DIR = os.path.join(SKILL_DIR, "work")
+UPLOAD_DIR = os.path.join(WORK_DIR, "_uploads")
+def _has_deps(exe: str) -> bool:
+    """解释器是否装齐了引擎依赖（pymupdf + python-docx）。"""
+    try:
+        r = subprocess.run([exe, "-c", "import fitz, docx"],
+                           capture_output=True, timeout=25)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _detect_python() -> str:
+    """解释器探测顺序：环境变量 → 项目内 venv → 当前解释器 → 常见本机约定路径。"""
+    env = os.environ.get("PDF2WORD_PYTHON")
+    if env and os.path.isfile(env):
+        return env
+    root = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(root)
+    for rel in ((".venv", "Scripts", "python.exe"), ("venv", "Scripts", "python.exe")):
+        cand = os.path.join(root, *rel)
+        if os.path.isfile(cand):
+            return cand
+    if sys.executable and _has_deps(sys.executable):
+        return sys.executable
+    # 作者本机把依赖装在独立环境里（OCR 栈同源）；别的机器走上面的分支
+    for cand in (r"D:\OCR\env\Scripts\python.exe",):
+        if os.path.isfile(cand) and _has_deps(cand):
+            return cand
+    return sys.executable
+
+
+PYTHON = _detect_python()
+MAX_UPLOAD = 800 * 1024 * 1024
+IS_WIN = os.name == "nt"
+
+for _d in (WORK_DIR, UPLOAD_DIR):
+    os.makedirs(_d, exist_ok=True)
+
+JOBS: dict[str, "Job"] = {}
+JOBS_LOCK = threading.Lock()
+
+
+# --------------------------------------------------------------------------- #
+# 工具
+# --------------------------------------------------------------------------- #
+def _py() -> str:
+    if os.path.isfile(PYTHON):
+        return PYTHON
+    return sys.executable
+
+
+def _child_env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _safe_name(name: str) -> str:
+    name = os.path.basename(name or "input.pdf")
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "input.pdf"
+    return name if name.lower().endswith(".pdf") else name + ".pdf"
+
+
+def _pdf_pages(path: str) -> int:
+    try:
+        import fitz  # type: ignore
+        with fitz.open(path) as doc:
+            return doc.page_count
+    except Exception:
+        return 0
+
+
+def _fmt_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+# --------------------------------------------------------------------------- #
+# 任务
+# --------------------------------------------------------------------------- #
+class Job:
+    """一次转换 = 一个任务。所有中间产物锁在 work/<id>/ 下。"""
+
+    def __init__(self, jid: str, filename: str, pdf_path: str, opts: dict):
+        self.id = jid
+        self.filename = filename
+        self.pdf_path = pdf_path
+        self.opts = opts
+        self.dir = os.path.join(WORK_DIR, jid)
+        os.makedirs(self.dir, exist_ok=True)
+        self.docx = os.path.join(self.dir, "out.docx")
+        self.base = os.path.join(self.dir, "base.json")
+        self.report = os.path.join(self.dir, "自检报告.md")
+        self.doubts = os.path.join(self.dir, "存疑清单.md")
+        self.cond = threading.Condition()
+        self.events: list[dict] = []
+        self.logs: list[str] = []
+        self.status = "queued"          # queued|running|done|error|canceled
+        self.stage = "排队中"
+        self.progress = 0.0
+        self.pages = opts.get("pages_total") or 0
+        self.cur_page = 0
+        self.error = ""
+        self.summary: dict = {}
+        self.proc: subprocess.Popen | None = None
+        self.t0 = time.time()
+        self.elapsed = 0.0
+        self.cancel_flag = False
+
+    # -- 状态推送 -------------------------------------------------------- #
+    def emit(self, kind: str, **data):
+        ev = {"kind": kind, "t": round(time.time() - self.t0, 2), **data}
+        with self.cond:
+            self.events.append(ev)
+            self.cond.notify_all()
+
+    def log(self, line: str):
+        line = line.rstrip()
+        if not line:
+            return
+        with self.cond:
+            self.logs.append(line)
+            if len(self.logs) > 4000:
+                del self.logs[:1000]
+            self.cond.notify_all()
+        self.emit("log", text=line)
+
+    def set_stage(self, stage: str, progress: float | None = None):
+        self.stage = stage
+        if progress is not None:
+            self.progress = max(0.0, min(100.0, progress))
+        self.emit("stage", stage=stage, progress=self.progress)
+
+    def snapshot(self, with_logs: bool = False) -> dict:
+        d = {
+            "id": self.id,
+            "filename": self.filename,
+            "status": self.status,
+            "stage": self.stage,
+            "progress": round(self.progress, 1),
+            "pages": self.pages,
+            "cur_page": self.cur_page,
+            "elapsed": round((time.time() - self.t0) if self.status == "running" else self.elapsed, 1),
+            "error": self.error,
+            "opts": self.opts,
+            "summary": self.summary,
+            "has_docx": os.path.isfile(self.docx),
+            "has_report": os.path.isfile(self.report),
+            "has_doubts": os.path.isfile(self.doubts),
+            "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(self.t0)),
+            "dir": self.dir,
+            "size": _fmt_size(os.path.getsize(self.pdf_path)) if os.path.isfile(self.pdf_path) else "",
+        }
+        if with_logs:
+            with self.cond:
+                d["logs"] = list(self.logs[-200:])
+        return d
+
+    def save(self):
+        try:
+            with open(os.path.join(self.dir, "job.json"), "w", encoding="utf-8") as f:
+                d = self.snapshot(with_logs=False)
+                d["created_ts"] = self.t0
+                json.dump(d, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # -- 取消 ------------------------------------------------------------ #
+    def cancel(self):
+        self.cancel_flag = True
+        p = self.proc
+        if p and p.poll() is None:
+            try:
+                if IS_WIN:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                                   capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                else:
+                    p.terminate()
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# 执行链
+# --------------------------------------------------------------------------- #
+def _run(job: Job, cmd: list[str], stage: str, p0: float, p1: float,
+         page_span: tuple[int, int] | None = None, timeout: int = 7200) -> int:
+    """跑一个子进程，实时把 stdout 转成进度与日志。"""
+    job.set_stage(stage, p0)
+    job.log(f"$ {' '.join(os.path.basename(c) if i == 1 else c for i, c in enumerate(cmd))}")
+    kw = {}
+    if IS_WIN:
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        env=_child_env(), cwd=job.dir, **kw,
+    )
+    job.proc = proc
+    started = time.time()
+    assert proc.stdout is not None
+    try:
+        for raw in proc.stdout:
+            if job.cancel_flag:
+                break
+            line = raw.rstrip()
+            if not line:
+                continue
+            # tqdm 的进度条（\r 刷新）对界面无意义，且会把日志刷爆
+            if "it/s]" in line or "BatchRec" in line:
+                continue
+            job.log(line)
+            m = re.match(r"\[page (\d+)(?:/\d+)?\]", line)
+            if m and page_span:
+                total = max(1, job.pages or 1)
+                frac = min(1.0, int(m.group(1)) / total)
+                job.cur_page = int(m.group(1))
+                job.set_stage(f"{stage} · 第 {job.cur_page}/{total} 页",
+                              p0 + (p1 - p0) * frac * 0.96)
+            if time.time() - started > timeout:
+                job.log(f"ERROR: {stage} 超时 ({timeout}s)")
+                proc.kill()
+                break
+    finally:
+        rc = proc.wait()
+        job.proc = None
+    if not job.cancel_flag:
+        job.set_stage(stage, p1)
+    return rc
+
+
+def _verify_pages(base_json: str, limit: int = 12) -> str:
+    """挑出真正需要复核的页：低置信行 + 含表格的页。返回 '2,5,9' 或 ''（空=全量）。"""
+    try:
+        with open(base_json, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return ""
+    score_hit: dict[int, int] = {}
+    for ln in data.get("lines") or []:
+        try:
+            if not ln.get("dropped") and float(ln.get("score") or 1.0) < 0.93:
+                score_hit[int(ln.get("page") or 0)] = score_hit.get(int(ln.get("page") or 0), 0) + 1
+        except Exception:
+            continue
+    table_pages = {int(t.get("page") or 0) for t in (data.get("tables") or [])}
+    ranked = [p for p, _ in sorted(score_hit.items(), key=lambda kv: -kv[1]) if p > 0]
+    pages = list(dict.fromkeys(ranked + sorted(p for p in table_pages if p > 0)))[:limit]
+    return ",".join(str(p) for p in pages)
+
+
+def run_job(job: Job):
+    o = job.opts
+    try:
+        job.status = "running"
+        job.save()
+        job.emit("status", status="running")
+
+        # ---- 1. 转换（强制 OCR） ------------------------------------- #
+        cmd = [_py(), os.path.join(SCRIPTS, "pdf_to_word.py"), job.pdf_path,
+               "-o", job.docx, "--audit-json", job.base,
+               "--dpi", str(int(o.get("dpi") or 300)),
+               "--table-mode", o.get("table_mode") or "auto",
+               "--cache-dir", os.path.join(job.dir, "cache")]
+        if o.get("retry", True):
+            cmd += ["--retry-low-score", "0.90", "--retry-dpi", "400"]
+        else:
+            cmd += ["--retry-low-score", "0"]
+        if o.get("table_pages"):
+            cmd += ["--table-pages", o["table_pages"]]
+        if not o.get("borderless", True):
+            cmd += ["--no-borderless"]
+        if o.get("fast_ocr"):
+            cmd += ["--fast-ocr"]
+        t1 = time.time()
+        rc = _run(job, cmd, "识别与还原", 2, 66, page_span=(0, 0))
+        job.elapsed_convert = round(time.time() - t1, 1)
+        if job.cancel_flag:
+            job.status, job.stage = "canceled", "已取消"
+            job.emit("status", status="canceled")
+            job.save()
+            return
+        if rc != 0 or not os.path.isfile(job.docx):
+            raise RuntimeError(f"转换失败（退出码 {rc}），详见运行日志")
+
+        # ---- 2. 交付前自检 ------------------------------------------- #
+        sum_audit = os.path.join(job.dir, "audit_summary.json")
+        rc2 = _run(job, [_py(), os.path.join(SCRIPTS, "audit.py"), job.docx,
+                         "--audit-json", job.base, "--report", job.report,
+                         "--summary-json", sum_audit], "交付前自检", 66, 80)
+        audit_data = {}
+        if os.path.isfile(sum_audit):
+            try:
+                audit_data = json.load(open(sum_audit, encoding="utf-8"))
+            except Exception:
+                audit_data = {}
+            job.summary["audit"] = audit_data
+            job.emit("audit", data=audit_data)
+        if rc2 not in (0, 1):
+            job.log(f"WARN: 自检异常退出（码 {rc2}），但成稿已生成")
+
+        # ---- 3. 逐行复核（默认只挑疑难页） --------------------------- #
+        mode = o.get("verify") or "auto"
+        pages = ""
+        if mode != "off":
+            pages = o.get("verify_pages") or (_verify_pages(job.base) if mode == "auto" else "")
+            sum_ver = os.path.join(job.dir, "verify_summary.json")
+            cmd = [_py(), os.path.join(SCRIPTS, "verify_lines.py"), job.pdf_path,
+                   "--audit-json", job.base, "-o", job.doubts,
+                   "--summary-json", sum_ver, "--dpi", str(int(o.get("dpi") or 300))]
+            if pages:
+                cmd += ["--pages", pages]
+            job.set_stage("逐行复核" + (f" · 第 {pages} 页" if pages else " · 全量"), 80)
+            rc3 = _run(job, cmd, "逐行复核" + (f" · 第 {pages} 页" if pages else " · 全量"), 80, 96)
+            if os.path.isfile(sum_ver):
+                try:
+                    vad = json.load(open(sum_ver, encoding="utf-8"))
+                    job.summary["verify"] = {"pages": pages, "doubts": len(vad.get("doubts") or []),
+                                             "ok": vad.get("ok")}
+                    job.emit("verify", data=job.summary["verify"])
+                except Exception:
+                    pass
+            if rc3 not in (0, 1):
+                job.log("WARN: 复核异常退出，存疑清单可能不完整")
+
+        # ---- 4. 收尾 ------------------------------------------------ #
+        job.progress = 100.0
+        job.status = "done"
+        job.elapsed = round(time.time() - job.t0, 1)
+        job.set_stage("完成", 100.0)
+        job.emit("status", status="done", elapsed=job.elapsed)
+        job.log(f"DONE 用时 {job.elapsed}s")
+        job.save()
+    except Exception as e:
+        job.status, job.error = "error", str(e)
+        job.stage = "出错"
+        job.elapsed = round(time.time() - job.t0, 1)
+        job.log("ERROR: " + str(e))
+        job.log(traceback.format_exc(limit=3))
+        job.emit("status", status="error", error=str(e))
+        job.save()
+
+
+# --------------------------------------------------------------------------- #
+# HTTP
+# --------------------------------------------------------------------------- #
+def _read_json(handler) -> dict:
+    n = int(handler.headers.get("Content-Length") or 0)
+    if n <= 0:
+        return {}
+    return json.loads(handler.rfile.read(n).decode("utf-8") or "{}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PDF2Word/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *a):  # 静音访问日志，只在出错时喊
+        if str(a[1] if len(a) > 1 else "") not in ("200", "204", "304"):
+            sys.stderr.write("[http] %s\n" % (fmt % a))
+
+    # -- 响应助手 ---------------------------------------------------- #
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _err(self, msg, code=400):
+        self._json({"ok": False, "error": msg}, code)
+
+    def _file(self, path, download_name=""):
+        if not os.path.isfile(path):
+            self._err("文件不存在", 404)
+            return
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        if download_name:
+            from urllib.parse import quote
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{quote(download_name)}")
+        self.end_headers()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 16)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    # -- GET --------------------------------------------------------- #
+    def do_GET(self):
+        u = urlparse(self.path)
+        path, qs = unquote(u.path), parse_qs(u.query)
+        try:
+            if path in ("/", "/index.html"):
+                return self._file(os.path.join(WEB_DIR, "index.html"))
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if path.startswith("/web/"):
+                rel = path[5:]
+                full = os.path.normpath(os.path.join(WEB_DIR, rel))
+                if not full.startswith(WEB_DIR):
+                    return self._err("非法路径", 403)
+                return self._file(full)
+            if path == "/api/health":
+                return self._json({
+                    "ok": True, "python": _py(),
+                    "engine": os.path.isdir(r"D:\OCR\models\PP-OCRv6"),
+                    "workdir": WORK_DIR, "jobs": len(JOBS),
+                })
+            if path == "/api/jobs":
+                with JOBS_LOCK:
+                    items = [j.snapshot() for j in sorted(JOBS.values(), key=lambda x: -x.t0)]
+                return self._json({"ok": True, "jobs": items})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                return self._json({"ok": True, "job": job.snapshot(with_logs=True),
+                                   "events": len(job.events)})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/events$", path)
+            if m:
+                cur = qs.get("from", [self.headers.get("Last-Event-ID") or "0"])[0]
+                return self._sse(JOBS.get(m.group(1)), int(cur or 0))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(docx|report|doubts|log)$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                kind = m.group(2)
+                if kind == "docx":
+                    return self._file(job.docx, os.path.splitext(job.filename)[0] + ".docx")
+                if kind == "report":
+                    return self._file(job.report, os.path.splitext(job.filename)[0] + "_自检报告.md")
+                if kind == "doubts":
+                    return self._file(job.doubts, os.path.splitext(job.filename)[0] + "_存疑清单.md")
+                return self._json({"ok": True, "logs": job.logs[-2000:]})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/page/(\d+)$", path)
+            if m:
+                return self._preview(m.group(1), int(m.group(2)))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/layout/(\d+)$", path)
+            if m:
+                return self._layout(JOBS.get(m.group(1)), int(m.group(2)))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/docx-blocks$", path)
+            if m:
+                return self._docx_blocks(JOBS.get(m.group(1)))
+            return self._err("未找到", 404)
+        except BrokenPipeError:
+            return
+        except Exception as e:
+            traceback.print_exc()
+            return self._err(f"服务端错误: {e}", 500)
+
+    # -- POST -------------------------------------------------------- #
+    def do_POST(self):
+        u = urlparse(self.path)
+        path, qs = unquote(u.path), parse_qs(u.query)
+        try:
+            if path == "/api/upload":
+                return self._upload(qs)
+            if path == "/api/jobs":
+                body = _read_json(self)
+                upload_id = body.get("upload_id") or ""
+                src = os.path.join(UPLOAD_DIR, f"{upload_id}.pdf")
+                if not re.match(r"^[0-9a-f]{8}$", upload_id) or not os.path.isfile(src):
+                    return self._err("上传文件已失效，请重新上传", 400)
+                name = _safe_name(body.get("filename") or "input.pdf")
+                jid = uuid.uuid4().hex[:8]
+                jdir = os.path.join(WORK_DIR, jid)
+                os.makedirs(jdir, exist_ok=True)
+                dst = os.path.join(jdir, name)
+                os.replace(src, dst)
+                opts = dict(body.get("opts") or {})
+                opts["pages_total"] = _pdf_pages(dst)
+                job = Job(jid, name, dst, opts)
+                with JOBS_LOCK:
+                    JOBS[jid] = job
+                job.save()
+                threading.Thread(target=run_job, args=(job,), daemon=True).start()
+                return self._json({"ok": True, "job": job.snapshot()})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(cancel|open|retry)$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                act = m.group(2)
+                if act == "cancel":
+                    job.cancel()
+                    return self._json({"ok": True})
+                if act == "open":
+                    target = job.docx if os.path.isfile(job.docx) else job.dir
+                    if IS_WIN:
+                        subprocess.Popen(["explorer", "/select," + target]
+                                         if os.path.isfile(target) else ["explorer", target])
+                    return self._json({"ok": True})
+                if act == "retry":
+                    body = _read_json(self)
+                    opts = dict(body.get("opts") or job.opts)
+                    opts["pages_total"] = job.pages
+                    jid = uuid.uuid4().hex[:8]
+                    jdir = os.path.join(WORK_DIR, jid)
+                    os.makedirs(jdir, exist_ok=True)
+                    dst = os.path.join(jdir, job.filename)
+                    import shutil
+                    shutil.copy2(job.pdf_path, dst)
+                    # 带上上一轮的页级缓存：改参数重跑时能命中的页直接复用（断点续跑）
+                    src_cache = os.path.join(job.dir, "cache")
+                    if os.path.isdir(src_cache):
+                        try:
+                            shutil.copytree(src_cache, os.path.join(jdir, "cache"))
+                        except Exception:
+                            pass
+                    nj = Job(jid, job.filename, dst, opts)
+                    with JOBS_LOCK:
+                        JOBS[jid] = nj
+                    nj.save()
+                    threading.Thread(target=run_job, args=(nj,), daemon=True).start()
+                    return self._json({"ok": True, "job": nj.snapshot()})
+            return self._err("未找到", 404)
+        except BrokenPipeError:
+            return
+        except Exception as e:
+            traceback.print_exc()
+            return self._err(f"服务端错误: {e}", 500)
+
+    # -- 上传 -------------------------------------------------------- #
+    def _upload(self, qs):
+        total = int(self.headers.get("Content-Length") or 0)
+        if total <= 0:
+            return self._err("空文件", 400)
+        if total > MAX_UPLOAD:
+            return self._err(f"文件过大（上限 {MAX_UPLOAD // 1024 // 1024}MB）", 413)
+        name = _safe_name(qs.get("name", ["input.pdf"])[0])
+        uid = uuid.uuid4().hex[:8]
+        tmp = os.path.join(UPLOAD_DIR, f"{uid}.pdf")
+        left = total
+        with open(tmp, "wb") as f:
+            while left > 0:
+                chunk = self.rfile.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                f.write(chunk)
+                left -= len(chunk)
+        if left > 0:
+            os.remove(tmp)
+            return self._err("上传中断", 400)
+        pages = _pdf_pages(tmp)
+        if pages == 0:
+            os.remove(tmp)
+            return self._err("不是可解析的 PDF（或已加密）", 400)
+        self._json({"ok": True, "upload_id": uid, "filename": name,
+                    "pages": pages, "size": _fmt_size(total)})
+
+    # -- SSE --------------------------------------------------------- #
+    def _sse(self, job, cursor):
+        if not job:
+            return self._err("任务不存在", 404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.wfile.write(b": connected\n\n")
+        self.wfile.flush()
+        last_ping = time.time()
+        try:
+            while True:
+                with job.cond:
+                    while cursor >= len(job.events) and job.status in ("queued", "running"):
+                        job.cond.wait(10)
+                        break
+                    batch = job.events[cursor:]
+                for ev in batch:
+                    payload = json.dumps(ev, ensure_ascii=False)
+                    self.wfile.write(f"id: {cursor}\ndata: {payload}\n\n".encode("utf-8"))
+                    cursor += 1
+                if batch:
+                    self.wfile.flush()
+                    last_ping = time.time()
+                else:
+                    if job.status not in ("queued", "running"):
+                        break
+                    if time.time() - last_ping > 12:
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        last_ping = time.time()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    # -- 预览 -------------------------------------------------------- #
+    def _preview(self, jid, page):
+        job = JOBS.get(jid)
+        if not job:
+            return self._err("任务不存在", 404)
+        cache = os.path.join(job.dir, "pages", f"p{page:03d}.png")
+        if not os.path.isfile(cache):
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            try:
+                import fitz  # type: ignore
+                with fitz.open(job.pdf_path) as doc:
+                    if page < 1 or page > doc.page_count:
+                        return self._err("页码越界", 404)
+                    pix = doc[page - 1].get_pixmap(dpi=110)
+                    pix.save(cache)
+            except Exception as e:
+                return self._err(f"渲染失败: {e}", 500)
+        return self._file(cache)
+
+    # -- 版面叠加（P1-2）：把底稿的行/表坐标喂给前端画 SVG ------------ #
+    def _layout(self, job, page):
+        if not job:
+            return self._err("任务不存在", 404)
+        base = getattr(job, "_base_cache", None)
+        if base is None:
+            try:
+                with open(job.base, encoding="utf-8") as f:
+                    base = json.load(f)
+            except Exception as e:
+                return self._err(f"底稿不可读: {e}", 404)
+            job._base_cache = base
+        try:
+            import fitz
+            with fitz.open(job.pdf_path) as doc:
+                if page < 1 or page > doc.page_count:
+                    return self._err("页码越界", 404)
+                r = doc[page - 1].rect
+        except Exception as e:
+            return self._err(f"读取页面失败: {e}", 500)
+        # 坐标统一在 canonical 300dpi 像素空间里（与底稿 box 同一套）
+        cw, ch = r.width / 72.0 * 300.0, r.height / 72.0 * 300.0
+        lines = [{"box": l.get("box"), "dropped": bool(l.get("dropped")),
+                  "score": l.get("score"), "text": (l.get("text") or "")[:40]}
+                 for l in (base.get("lines") or []) if int(l.get("page") or 0) == page]
+        tables = [{"box": t.get("box"), "source": t.get("source"),
+                   "rows": len(t.get("rows") or [])}
+                  for t in (base.get("tables") or []) if int(t.get("page") or 0) == page]
+        return self._json({"ok": True, "w": cw, "h": ch,
+                           "dpi": base.get("dpi") or 300,
+                           "lines": lines, "tables": tables})
+
+    def _docx_blocks(self, job):
+        if not job:
+            return self._err("任务不存在", 404)
+        if not os.path.isfile(job.docx):
+            return self._err("成稿尚未生成", 404)
+        try:
+            from docx import Document
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
+        except Exception as e:
+            return self._err(f"读取 docx 失败: {e}", 500)
+        doc = Document(job.docx)
+        blocks, buf = [], []
+        body = doc.element.body
+        for child in body.iterchildren():
+            tag = child.tag.split("}")[-1]
+            if tag == "p":
+                p = Paragraph(child, doc)
+                txt = (p.text or "").strip()
+                if not txt:
+                    continue
+                style = (p.style.name or "").lower()
+                kind = "h" if ("heading" in style or "标题" in style) else "p"
+                buf.append({"kind": kind, "text": txt})
+            elif tag == "tbl":
+                t = Table(child, doc)
+                rows = []
+                for r in t.rows:
+                    rows.append([c.text.strip() for c in r.cells])
+                buf.append({"kind": "table", "rows": rows})
+        blocks = buf
+        return self._json({"ok": True, "blocks": blocks, "count": len(blocks)})
+
+
+# --------------------------------------------------------------------------- #
+# 启动
+# --------------------------------------------------------------------------- #
+def _load_existing():
+    if not os.path.isdir(WORK_DIR):
+        return
+    for name in os.listdir(WORK_DIR):
+        meta = os.path.join(WORK_DIR, name, "job.json")
+        if not (re.match(r"^[0-9a-f]{8}$", name) and os.path.isfile(meta)):
+            continue
+        try:
+            d = json.load(open(meta, encoding="utf-8"))
+            pdf = os.path.join(WORK_DIR, name, d.get("filename") or "input.pdf")
+            if not os.path.isfile(pdf):
+                continue
+            j = Job(name, d.get("filename"), pdf, d.get("opts") or {})
+            j.status = d.get("status") if d.get("status") in ("done", "error", "canceled") else "error"
+            j.stage = d.get("stage") or "历史任务"
+            j.progress = 100.0 if j.status == "done" else d.get("progress", 0)
+            j.pages = d.get("pages") or 0
+            j.elapsed = d.get("elapsed", 0)
+            j.summary = d.get("summary") or {}
+            j.error = d.get("error") or ""
+            j.t0 = float(d.get("created_ts") or (time.time() - float(d.get("elapsed") or 0)))
+            JOBS[name] = j
+        except Exception:
+            continue
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PDF→Word 本地工作台")
+    ap.add_argument("--port", type=int, default=9800)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--open", action="store_true", help="启动后打开浏览器")
+    args = ap.parse_args()
+
+    _load_existing()
+    if not os.path.isfile(os.path.join(WEB_DIR, "index.html")):
+        print("ERROR: 缺少 web/index.html")
+        return 2
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    httpd.daemon_threads = True
+    url = f"http://{args.host}:{args.port}/"
+    print("=" * 58)
+    print("  PDF → Word 本地工作台")
+    print(f"  地址:  {url}")
+    print(f"  引擎:  {_py()}")
+    print(f"  任务:  {WORK_DIR}")
+    print("  关闭窗口或 Ctrl+C 结束服务")
+    print("=" * 58)
+    if args.open:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

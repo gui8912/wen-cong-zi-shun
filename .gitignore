@@ -1,0 +1,21 @@
+# Python 运行时产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 任务产物与缓存（含用户文档，绝不入库）
+work/
+*.docx
+*.doc
+
+# 测试样本 PDF
+*.pdf
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
