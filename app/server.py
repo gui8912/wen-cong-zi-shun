@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-PDF → Word 本地工作台（零依赖 · Python 标准库 · 全程本地）
+PDF → Word 本地工作台（HTTP 层纯标准库 · 全程本地）
 
 为什么有这个：命令行跑一次会散落一堆中间文件（base.json / report.md / doubts.md / pages/*.png），
 用户分不清哪个是交付件。改成"一个网页应用"：上传 → 看进度 → 看自检结果 → 下载 docx，
@@ -10,7 +10,8 @@ PDF → Word 本地工作台（零依赖 · Python 标准库 · 全程本地）
     python app/server.py [--port 9800] [--open]
     （解释器不在 PATH 时，用环境变量 PDF2WORD_PYTHON 指定）
 
-不依赖 fastapi/flask；只依赖引擎目录里的 pymupdf/python-docx（与转换脚本同一套环境）。
+不依赖 fastapi/flask；预览/版面叠加/成稿对照会用 pymupdf/python-docx，
+因此服务台本身也要由装齐依赖的解释器启动（与转换脚本同一套环境）。
 """
 from __future__ import annotations
 
@@ -157,10 +158,32 @@ def _safe_name(name: str) -> str:
 
 
 def _pdf_pages(path: str) -> int:
+    """页数探测。
+
+    服务台与转换脚本默认共用装齐依赖的解释器；若有人拿干净解释器直接起服务台，
+    借转换解释器的 pymupdf 读一次，免得把任何上传都误判成"0 页的坏 PDF"。
+    """
     try:
         import fitz  # type: ignore
-        with fitz.open(path) as doc:
-            return doc.page_count
+    except ImportError:
+        fitz = None
+    if fitz is not None:
+        try:
+            with fitz.open(path) as doc:
+                return doc.page_count
+        except Exception:
+            return 0
+    try:
+        r = subprocess.run(
+            [_py(), "-c",
+             "import fitz,sys;d=fitz.open(sys.argv[1]);n=d.page_count;d.close();print(n)",
+             path], capture_output=True, timeout=30)
+        if r.returncode == 0:
+            # 有些版本 import fitz 会往 stdout 打弃用警告，只取最后一行数字
+            tail = r.stdout.decode("utf-8", "replace").strip().splitlines()
+            if tail:
+                return int(tail[-1])
+        return 0
     except Exception:
         return 0
 
@@ -696,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
         pages = _pdf_pages(tmp)
         if pages == 0:
             os.remove(tmp)
-            return self._err("不是可解析的 PDF（或已加密）", 400)
+            return self._err("不是可解析的 PDF（或已加密、或 pymupdf 未装齐）", 400)
         self._json({"ok": True, "upload_id": uid, "filename": name,
                     "pages": pages, "size": _fmt_size(total)})
 

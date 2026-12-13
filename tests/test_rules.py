@@ -66,6 +66,21 @@ class TestFixes13(unittest.TestCase):
                          "本机 OCR 不采信文字层逐页渲染后重新识别")
         self.assertEqual(para_rules.clean_cjk_spaces("第一章 总 则"), "第一章 总则")
 
+    def test_cjk_spaces_guard_no_collision(self):
+        """旧占位符 \\x00%d\\x00 会与含 NUL 的极端文本碰撞；新哨兵不留在输出里。"""
+        s = "第一章 总 则\x000\x00附加 文 字"
+        self.assertEqual(para_rules.clean_cjk_spaces(s), "第一章 总则\x000\x00附加文字")
+        self.assertNotIn("\ue000", para_rules.clean_cjk_spaces(s))
+        self.assertEqual(para_rules.clean_cjk_spaces("第一章 总 则 第十二条 适用 范围"),
+                         "第一章 总则 第十二条 适用范围")
+
+    def test_right_edge_map_no_page_fallback(self):
+        """版心右边界只按 (页, 栏) 出，不残留取第一栏值的页级回退键。"""
+        ls = [line("甲", 100, 100, 1100, 145), line("乙", 100, 180, 1100, 225)]
+        m = P._right_edge_map(ls)
+        self.assertTrue(all(isinstance(k, tuple) and len(k) == 2 for k in m))
+        self.assertIn((0, 0), m)
+
 
 class TestParagraphRules(unittest.TestCase):
     def test_cross_page_continuation(self):
@@ -131,6 +146,26 @@ class TestLanding(unittest.TestCase):
         finally:
             if env is not None:
                 os.environ["PDF2WORD_MODELS_DIR"] = env
+
+    def test_pdf_pages_falls_back_when_server_lacks_fitz(self):
+        """服务台由干净解释器启动时，页数探测要借转换解释器的 pymupdf。"""
+        import server
+        import fitz
+        p = os.path.join(tempfile.gettempdir(), "wczs_pages_%d.pdf" % os.getpid())
+        d = fitz.open()
+        d.new_page()
+        d.save(p)
+        d.close()
+        saved = sys.modules.get("fitz")
+        sys.modules["fitz"] = None          # 让 import fitz 抛 ImportError
+        try:
+            self.assertEqual(server._pdf_pages(p), 1)
+        finally:
+            if saved is None:
+                sys.modules.pop("fitz", None)
+            else:
+                sys.modules["fitz"] = saved
+            os.remove(p)
 
     def test_result_cache_signature_tracks_style_module(self):
         """改 docx_style.py 的 mtime 必须让结果级缓存失效。"""

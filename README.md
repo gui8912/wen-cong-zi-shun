@@ -16,6 +16,10 @@
 
 ---
 
+## 1.3.2 工作台端到端复核（2026-12-14）
+
+用干净解释器启动工作台做端到端转换时，发现服务台解释器探测链把预览/版面叠加所需的 `pymupdf`/`python-docx` 漏掉了，导致上传任何 PDF 都报"不是可解析的 PDF"。现让服务台与转换脚本共用装齐依赖的解释器，并给页数探测加子进程兜底；同时收掉独立复审剩下三个建议项（版心右边界页级回退、口径溯源、占位符碰撞），回归补到 15 条断言。详见 `CHANGELOG.md`。
+
 ## 1.3.1 独立复审整改（2026-12-14）
 
 发布前盲评整改：去掉模型路径硬编码（普通笔记本拉取后可直接跑）、修好"跨页续段"死分支与跨页同 y 误并段、核心版式/断行模块不再静默降级、结果级缓存签名覆盖全部脚本，并补上 `tests/test_rules.py` 可复现回归。详见 `CHANGELOG.md`。
@@ -115,7 +119,7 @@ OCR 用 PP-OCRv6 medium。权重按 `--models-dir` → 环境变量 `PDF2WORD_MO
 python app\server.py --port 9800 --open
 ```
 
-服务台本身只用标准库；转换脚本的解释器按 `PDF2WORD_PYTHON` → 项目内 `.venv`/`venv` → 当前解释器 → `PDF2WORD_PYTHON_FALLBACK` 的顺序探测，要求装齐 `fitz/docx/numpy/cv2/rapidocr/onnxruntime`。`启动.bat` 会在本机独立 OCR 环境存在时自动设好兜底，别的机器不需要它。
+服务台的 HTTP 层只用标准库（不依赖 fastapi/flask），但**预览、版面叠加、成稿对照要用 `pymupdf`/`python-docx`**，所以服务台和转换脚本应共用同一个装齐依赖的解释器（`fitz/docx/numpy/cv2/rapidocr/onnxruntime`）。`启动.bat` 按 `PDF2WORD_PYTHON` → 项目内 `.venv`/`venv` → 本机独立 OCR 环境（存在时） → PATH 里的 `python` 选它；普通笔记本 `pip install -r requirements.txt` 之后 `python` 就是那个解释器。服务端另按 `PDF2WORD_PYTHON` → 项目内 venv → 当前解释器 → `PDF2WORD_PYTHON_FALLBACK` 探测转换解释器，两者通常相同。直接命令行启动时也要用装齐依赖的解释器。
 
 界面三个页签，外加一个常驻日志抽屉：
 
@@ -207,7 +211,7 @@ work/<任务id>/
 python tests\test_rules.py
 ```
 
-12 条规则级断言（不跑 OCR）：4 个修复点、跨页断行两处边界、定稿版式、模型目录解析、结果级缓存签名敏感性。改版式或断行规则后先跑它。
+15 条规则级断言（不跑 OCR）：4 个修复点、跨页断行两处边界、定稿版式、模型目录解析、结果级缓存签名敏感性、哨兵碰撞、版心边界键、服务台页数探测兜底。改版式或断行规则后先跑它。
 
 ## 借鉴与许可（保留声明，勿删）
 
@@ -220,6 +224,14 @@ python tests\test_rules.py
 | 页眉"移到页顶而非删除" | marker `marker/processors/page_header.py` | Apache-2.0 | 改为分级：真页眉删、大字号标题顶置 |
 | 竖分隔线切栏 | [docling](https://github.com/docling-project/docling) `models/postprocessing/reading_order_rb.py`（© IBM） | MIT | 只取"近满页高竖线"这一确定性子集，未移植 1363 行图论排序 |
 | 隐藏文字层 / 提示注入标记 | [jztan/pdf-mcp](https://github.com/jztan/pdf-mcp) | MIT | 改为本地 PyMuPDF 实现 |
+
+**版式与断行口径（规则借鉴，非代码移植）**：`scripts/docx_style.py`、`scripts/para_rules.py`
+参考同一用户长期自用的 `scanned-pdf-ocr` 技能（`references/workflow.md` 3.3–3.5、7.1 及
+`references/build_template.py`）的公文排版规范重新实现，未复制该技能代码，因而不新增第三方许可义务。
+口径摘要：A4、四边 20mm、正文四号宋体配 Times New Roman、固定 21 磅行距、首行缩进 2 字符、
+标题三级；断行按「禁行首标点 → 同一视觉行 → 标题/落款 → 强/弱终止标点 → 西文边界 →
+跨页续段 → 几何」优先级裁决。
+注意本项目自带的 `references/workflow.md` 7.1 是「移植清单与许可证」，与上述同名章节不是一回事。
 
 ## 许可
 

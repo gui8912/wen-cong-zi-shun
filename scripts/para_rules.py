@@ -60,20 +60,27 @@ def strip_invisible(text: str) -> str:
     return out.replace("\t", " ").replace("\u3000", " ")
 
 
+_GUARD = "\ue000"          # 私有区哨兵：正常公文正文里不会出现
+
+
 def clean_cjk_spaces(text: str) -> str:
     """清理"汉字 + 空格 + 汉字"的孤立空格。
 
     但保护"第X章 总则"这类编号后空格：先挖出来再放回，避免把标题的间隔吃掉。
+    占位符用私有区字符而不是 "\\x00%d\\x00"：后者既可能与极端文本碰撞，
+    NUL 又不会被 strip_invisible 剔掉。原文若真含哨兵，则跳过保护只做普通清理。
     """
     if not text:
         return ""
     keep = []
+    guarded = _GUARD not in text
 
     def _hold(m):
         keep.append(m.group(0))
-        return "\x00%d\x00" % (len(keep) - 1)
+        return _GUARD + chr(0xE100 + len(keep) - 1) + _GUARD
 
-    tmp = re.sub(r"第[一二三四五六七八九十百零〇\d]+[章节条款项篇]\s+", _hold, text)
+    tmp = (re.sub(r"第[一二三四五六七八九十百零〇\d]+[章节条款项篇]\s+", _hold, text)
+           if guarded else text)
     # 最多 5 轮，命中一轮才跑下一轮（大文档下这是最有效的提速手段）
     for _ in range(5):
         new = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", tmp)
@@ -81,7 +88,7 @@ def clean_cjk_spaces(text: str) -> str:
             break
         tmp = new
     for i, k in enumerate(keep):
-        tmp = tmp.replace("\x00%d\x00" % i, k)
+        tmp = tmp.replace(_GUARD + chr(0xE100 + i) + _GUARD, k)
     return tmp
 
 

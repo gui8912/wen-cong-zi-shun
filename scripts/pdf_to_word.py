@@ -1423,7 +1423,6 @@ def _right_edge_map(lines: List[Line]) -> Dict[Any, float]:
         except Exception:
             edge = float(max(body))
         out[key] = edge
-        out.setdefault(key[0], edge)
     return out
 
 
@@ -1500,7 +1499,7 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
         close = pitch_ratio < 1.35
         aligned = h_ov >= 0.55
         geo = same_page and same_col and (close and aligned and not deep_indent)
-        re = right_edge.get((prev.page, prev.col), right_edge.get(prev.page))
+        re = right_edge.get((prev.page, prev.col))
         ragged = para_rules.ragged_ratio(prev.x1, re) if re else 1.0
         merge = para_rules.should_merge(
             prev, ln, geo, same_row=(same_page and same_row and same_col),
