@@ -54,6 +54,8 @@ pip install -r requirements.txt
 
 ## 启动工作台
 
+![文从字顺工作台](docs/screenshot-workbench.png)
+
 双击 **`启动.bat`**，浏览器自动打开。默认地址 `http://127.0.0.1:9800/`，
 端口被占用时用 `--port` 换一个。关掉命令行窗口即退出。
 
