@@ -49,8 +49,8 @@
     display:grid;grid-template-columns:352px minmax(0,1fr);
     height:calc(100% - 56px);
   }
-  .side{border-right:1px solid var(--line);overflow:auto;padding:16px;background:#10151c}
-  .stage{overflow:auto;padding:18px 20px}
+  .side{border-right:1px solid var(--line);overflow:auto;padding:16px;background:#10151c;min-height:0}
+  .stage{overflow:auto;padding:18px 20px;min-height:0}
 
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px}
   .card+.card{margin-top:12px}
@@ -170,6 +170,33 @@
   .logbox .ln{opacity:.95}
   .logbox .ln.pg{color:#cfe0ff}
   .logbox .ln.err{color:#ff9a9a}
+
+  /* 常驻日志抽屉：详情区改为 flex，内容自己滚，抽屉固定底部不遮挡。
+     高度用 vh 算——父级 .stage 的高度来自 grid 拉伸（used value），
+     height:100% 解析不到，会退化成 auto 把内容撑出视口。 */
+  .detwrap{display:flex;flex-direction:column;height:calc(100vh - 92px);min-height:0}
+  .detwrap .panescroll{flex:1 1 auto;min-height:80px;overflow:auto;padding-right:2px}
+  .logdock{
+    flex:0 0 auto;margin-top:12px;
+    border:1px solid var(--line);border-radius:10px;background:#0c1015;
+    overflow:hidden;
+  }
+  .logdock-hd{
+    display:flex;align-items:center;gap:9px;padding:8px 12px;background:#0e131a;
+    border-bottom:1px solid var(--line);font-size:12.5px;color:var(--dim);
+  }
+  .logdock-hd b{color:#e8edf5;font-weight:600;letter-spacing:.2px}
+  .logdock-hd .live{width:7px;height:7px;border-radius:50%;background:#22c9a0;animation:lpulse 1.8s ease-in-out infinite}
+  .logdock-hd .live.idle{background:#55617a;animation:none}
+  .logdock-hd .cnt{font:11.5px/1 "Cascadia Mono",Consolas,monospace;opacity:.8}
+  @keyframes lpulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .logdock .logbox{height:150px;border:0;border-radius:0;padding:10px 12px;background:transparent}
+  .logdock.collapsed .logbox{display:none}
+  .logdock.collapsed .logdock-hd{border-bottom:0}
+  @media (max-height:760px){
+    .logdock .logbox{height:96px}
+    .detwrap .kpi .v{font-size:19px}
+  }
 
   .doc{
     background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:26px 30px;
@@ -500,6 +527,7 @@ function renderDetail() {
   }
 
   const body =
+    '<div class="detwrap">' +
     '<div class="det-head">' +
       '<button class="btn ghost back" id="backBtn">← 返回</button>' +
       '<div style="min-width:0"><h2>' + esc(j.filename) + '</h2>' +
@@ -520,16 +548,31 @@ function renderDetail() {
       esc(j.error || "未知错误") + "</div></div>" : "") +
     kpis +
     '<div class="tabs">' +
-      tab("overview", "自检结果") + tab("docx", "成稿预览") + tab("pages", "逐页对照") + tab("log", "运行日志") +
+      tab("overview", "自检结果") + tab("docx", "成稿预览") + tab("pages", "逐页对照") +
     "</div>" +
-    '<div class="pane on" id="pane-overview"></div>' +
-    '<div class="pane" id="pane-docx"><div class="empty">按「成稿预览」加载</div></div>' +
-    '<div class="pane" id="pane-pages"><div class="empty">按「逐页对照」加载</div></div>' +
-    '<div class="pane" id="pane-log"><div class="logbox" id="logBox"></div></div>';
+    '<div class="panescroll">' +
+      '<div class="pane on" id="pane-overview"></div>' +
+      '<div class="pane" id="pane-docx"><div class="empty">按「成稿预览」加载</div></div>' +
+      '<div class="pane" id="pane-pages"><div class="empty">按「逐页对照」加载</div></div>' +
+    "</div>" +
+    '<div class="logdock" id="logDock">' +
+      '<div class="logdock-hd">' +
+        '<i class="live" id="logLive"></i><b>运行日志</b>' +
+        '<span class="cnt" id="logCnt"></span>' +
+        '<span class="grow"></span>' +
+        '<button class="btn ghost" id="logToggle">收起</button>' +
+      "</div>" +
+      '<div class="logbox" id="logBox"></div>' +
+    "</div>" +
+    "</div>";
 
   $("#detailView").innerHTML = body;
   $("#backBtn").onclick = backToList;
   document.querySelectorAll(".tab").forEach((t) => t.onclick = () => switchTab(t.dataset.k));
+  const dock = $("#logDock"), tg = $("#logToggle");
+  if (tg && dock) {
+    tg.onclick = () => { tg.textContent = dock.classList.toggle("collapsed") ? "展开" : "收起"; };
+  }
   renderOverview();
   renderLog();
   switchTab(S.tab, true);
@@ -601,16 +644,29 @@ function renderOverview() {
   if (cb) cb.onclick = () => api("/api/jobs/" + j.id + "/cancel", { method: "POST" }).then(() => toast("已请求取消")).catch((e) => toast(e.message, true));
 }
 
+let logRaf = 0;
+function scheduleLog() {
+  if (logRaf) return;
+  logRaf = requestAnimationFrame(() => { logRaf = 0; renderLog(); });
+}
+
 function renderLog() {
   const box = $("#logBox");
   if (!box) return;
+  // 用户正往上翻看时不要把他拽回底部
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
   box.innerHTML = S.logs.slice(-260).map((l) =>
-    '<div class="ln' + (/^\[page/.test(l) ? " pg" : "") + (/error|ERROR|Traceback|失败/.test(l) ? " err" : "") + '">' + esc(l) + "</div>"
+    '<div class="ln' + (/^\[page/.test(l) ? " pg" : "") + (/error|ERROR|Traceback|失败|rejected/.test(l) ? " err" : "") + '">' + esc(l) + "</div>"
   ).join("");
-  box.scrollTop = box.scrollHeight;
+  if (atBottom) box.scrollTop = box.scrollHeight;
+  const cnt = $("#logCnt");
+  if (cnt) cnt.textContent = S.logs.length ? S.logs.length + " 行" : "";
+  const lv = $("#logLive");
+  if (lv) lv.classList.toggle("idle", !(S.cur && (S.cur.status === "running" || S.cur.status === "queued")));
 }
 
 async function switchTab(k, silent) {
+  if (!document.getElementById("pane-" + k)) k = "overview";
   S.tab = k;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.k === k));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + k));
@@ -739,7 +795,7 @@ function attach() {
     if (ev.kind === "log") {
       S.logs.push(ev.text);
       if (S.logs.length > 1500) S.logs.splice(0, 500);
-      if (S.tab === "log") renderLog();
+      scheduleLog();
     } else if (ev.kind === "stage") {
       S.cur.stage = ev.stage; S.cur.progress = ev.progress; paintLive();
     } else if (ev.kind === "audit") {

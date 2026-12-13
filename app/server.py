@@ -7,7 +7,7 @@ PDF → Word 本地工作台（零依赖 · Python 标准库 · 全程本地）
 中间文件全部关进 work/<任务id>/ 里，界面上只暴露成稿与两份报告。
 
 启动：
-    python app\server.py [--port 9800] [--open]
+    python app/server.py [--port 9800] [--open]
     （解释器不在 PATH 时，用环境变量 PDF2WORD_PYTHON 指定）
 
 不依赖 fastapi/flask；只依赖引擎目录里的 pymupdf/python-docx（与转换脚本同一套环境）。
@@ -199,7 +199,7 @@ class Job:
     def save(self):
         try:
             with open(os.path.join(self.dir, "job.json"), "w", encoding="utf-8") as f:
-                d = self.snapshot(with_logs=False)
+                d = self.snapshot(with_logs=True)
                 d["created_ts"] = self.t0
                 json.dump(d, f, ensure_ascii=False, indent=2)
         except Exception:
@@ -743,6 +743,7 @@ def _load_existing():
             j.pages = d.get("pages") or 0
             j.elapsed = d.get("elapsed", 0)
             j.summary = d.get("summary") or {}
+            j.logs = d.get("logs") or []
             j.error = d.get("error") or ""
             j.t0 = float(d.get("created_ts") or (time.time() - float(d.get("elapsed") or 0)))
             JOBS[name] = j
