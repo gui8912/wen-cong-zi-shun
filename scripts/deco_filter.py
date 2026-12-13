@@ -181,15 +181,28 @@ def whiten_red_stamps(img: np.ndarray) -> Tuple[np.ndarray, List[Dict[str, Any]]
 # --------------------------------------------------------------------------- filter
 
 
+# why -> kind：前端按 kind 着色，用户一眼看出剔的是水印还是印章。
+# rot（斜排）与 pale（浅灰）都归 watermark；seal 归 seal；底纹单独标 shading。
+_KIND_OF = {"rot": "watermark", "pale": "shading", "seal": "seal"}
+
+
 def filter_items(items: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """按装饰层判据剔除；items 必须已经过 annotate()。"""
+    """按装饰层判据剔除；items 必须已经过 annotate()。
+
+    stats 里两类计数并存：
+      - rot/pale/seal：判据维度（兼容旧报告）
+      - kinds：业务分类 watermark/shading/seal（前端着色用）
+      - removed：逐条被剔记录（text/kind/why/box/angle/gray/sat），
+        落进 base.json 供逐页对照——丢字必须留痕，且要能看出丢的是哪一类。
+    """
     if not items:
-        return [], {"rot": 0, "pale": 0, "seal": 0, "examples": []}
+        return [], {"rot": 0, "pale": 0, "seal": 0, "kinds": {},
+                    "removed": [], "examples": []}
     skew, g0 = _page_profile(items)
     pale_on = g0 <= PALE_GUARD
     kept: List[Dict[str, Any]] = []
-    stats = {"rot": 0, "pale": 0, "seal": 0, "skew": round(skew, 2),
-             "ink_gray": round(g0, 1), "examples": []}
+    stats = {"rot": 0, "pale": 0, "seal": 0, "kinds": {}, "removed": [],
+             "skew": round(skew, 2), "ink_gray": round(g0, 1), "examples": []}
     for it in items:
         ang = abs(it.get("angle", 0.0) - skew)
         ink = it.get("ink") or {}
@@ -203,12 +216,19 @@ def filter_items(items: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
         elif sat >= SEAL_SAT and (ang >= SEAL_ANGLE or it.get("score", 1.0) < SEAL_SCORE):
             why = "seal"                    # 红章环形残字
         if why:
+            kind = _KIND_OF[why]
             stats[why] += 1
+            stats["kinds"][kind] = stats["kinds"].get(kind, 0) + 1
+            rec = {"text": str(it.get("text", ""))[:40], "kind": kind, "why": why,
+                   "box": [round(float(v), 1) for v in (it.get("box") or (0, 0, 0, 0))],
+                   "angle": round(it.get("angle", 0.0), 1),
+                   "gray": None if gray is None else round(gray, 0),
+                   "sat": round(sat, 2)}
+            stats["removed"].append(rec)
             if len(stats["examples"]) < 8:
-                stats["examples"].append({"text": str(it.get("text", ""))[:24],
-                                          "why": why, "angle": round(it.get("angle", 0.0), 1),
-                                          "gray": None if gray is None else round(gray, 0),
-                                          "sat": round(sat, 2)})
+                stats["examples"].append({"text": rec["text"], "why": why,
+                                          "kind": kind, "angle": rec["angle"],
+                                          "gray": rec["gray"], "sat": rec["sat"]})
             continue
         kept.append(it)
     return kept, stats

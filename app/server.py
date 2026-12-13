@@ -15,10 +15,12 @@ PDF → Word 本地工作台（零依赖 · Python 标准库 · 全程本地）
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -35,6 +37,47 @@ SCRIPTS = os.path.join(SKILL_DIR, "scripts")
 WEB_DIR = os.path.join(APP_DIR, "web")
 WORK_DIR = os.path.join(SKILL_DIR, "work")
 UPLOAD_DIR = os.path.join(WORK_DIR, "_uploads")
+RESULT_CACHE = os.path.join(WORK_DIR, "_resultcache")  # 内容寻址：同文件同参数跨任务复用
+
+
+def _file_sha256(path: str, limit: int = 64 << 20) -> str:
+    """文件内容的 hash；大只读前 64MB（PDF 正文足够区分，避免大件每次重读全量）。"""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            left = limit
+            while left > 0:
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                h.update(chunk)
+                left -= len(chunk)
+        st = os.stat(path)
+        h.update(str(st.st_size).encode())
+    except Exception:
+        return ""
+    return h.hexdigest()[:16]
+
+
+def _cache_signature(opts: dict) -> str:
+    """参数签名：任何影响转换结果的参数都必须进来，漏一个就会误用旧结果。"""
+    keys = ("dpi", "table_mode", "table_pages", "borderless", "retry",
+            "fast_ocr", "retry_low_score", "retry_dpi",
+            "verify", "verify_pages", "figures", "figure_min_area")
+    h = hashlib.sha256()
+    for k in keys:
+        h.update(f"{k}={opts.get(k)!r}|".encode("utf-8", "replace"))
+    # 引擎代码变了也必须失效：把脚本 mtime 混进签名
+    for name in ("pdf_to_word.py", "deco_filter.py", "table_grid.py",
+                 "borderless_table.py", "audit.py"):
+        p = os.path.join(SCRIPTS, name)
+        try:
+            h.update(f"{name}@{int(os.path.getmtime(p))}|".encode())
+        except Exception:
+            pass
+    return h.hexdigest()[:12]
+
+
 def _has_deps(exe: str) -> bool:
     """解释器是否装齐了引擎依赖（pymupdf + python-docx）。"""
     try:
@@ -296,6 +339,34 @@ def run_job(job: Job):
         job.save()
         job.emit("status", status="running")
 
+        # ---- 0. 内容寻址缓存：同文件+同参数跨任务复用 ---------------- #
+        # 以 sha256(文件内容) + 参数签名建键；文件名不参与，改名也命中。
+        # 命中后整段转换/自检/复核的产物直接拷回本任务目录，不动引擎。
+        fh = _file_sha256(job.pdf_path)
+        sig = _cache_signature(o)
+        ck = f"{fh}-{sig}"
+        cdir = os.path.join(RESULT_CACHE, ck)
+        cache_files = ("out.docx", "base.json", "自检报告.md",
+                       "audit_summary.json", "存疑清单.md", "verify_summary.json")
+        hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n))
+                               for n in cache_files[:3])  # 核心三件齐全才算命中
+        if hit:
+            job.log(f"缓存命中 {ck[:12]}…：同内容同参数，直接复用成稿")
+            os.makedirs(cdir, exist_ok=True)
+            for n in cache_files:
+                src = os.path.join(cdir, n)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(job.dir, n))
+            job.summary["cache"] = {"hit": True, "key": ck[:16]}
+            job.set_stage("完成（缓存命中）", 100.0)
+            job.progress = 100.0
+            job.status = "done"
+            job.elapsed = round(time.time() - job.t0, 1)
+            job.emit("status", status="done", elapsed=job.elapsed, cached=True)
+            job.log(f"DONE 缓存命中 用时 {job.elapsed}s")
+            job.save()
+            return
+
         # ---- 1. 转换（强制 OCR） ------------------------------------- #
         cmd = [_py(), os.path.join(SCRIPTS, "pdf_to_word.py"), job.pdf_path,
                "-o", job.docx, "--audit-json", job.base,
@@ -363,7 +434,18 @@ def run_job(job: Job):
             if rc3 not in (0, 1):
                 job.log("WARN: 复核异常退出，存疑清单可能不完整")
 
-        # ---- 4. 收尾 ------------------------------------------------ #
+        # ---- 4. 写缓存 + 收尾 --------------------------------------- #
+        if fh and sig:
+            try:
+                os.makedirs(cdir, exist_ok=True)
+                for n in cache_files:
+                    src = os.path.join(job.dir, n)
+                    if os.path.isfile(src):
+                        shutil.copy2(src, os.path.join(cdir, n))
+                job.log(f"缓存写入 {ck[:12]}…（下次同内容同参数秒出）")
+            except Exception as e:
+                job.log(f"WARN: 缓存写入失败（不影响交付）: {e}")
+        job.summary["cache"] = {"hit": False, "key": ck[:16]}
         job.progress = 100.0
         job.status = "done"
         job.elapsed = round(time.time() - job.t0, 1)
@@ -683,9 +765,16 @@ class Handler(BaseHTTPRequestHandler):
         tables = [{"box": t.get("box"), "source": t.get("source"),
                    "rows": len(t.get("rows") or [])}
                   for t in (base.get("tables") or []) if int(t.get("page") or 0) == page]
+        # 装饰层被剔项：逐页按 kind 回传，前端按类着色（水印蓝 / 底纹紫 / 印章红）
+        deco_page = (base.get("decorative") or {}).get(str(page)) or {}
+        deco = []
+        for r in (deco_page.get("removed") or []):
+            if r.get("box"):
+                deco.append({"box": r["box"], "kind": r.get("kind", ""),
+                             "why": r.get("why", ""), "text": (r.get("text") or "")[:30]})
         return self._json({"ok": True, "w": cw, "h": ch,
                            "dpi": base.get("dpi") or 300,
-                           "lines": lines, "tables": tables})
+                           "lines": lines, "tables": tables, "deco": deco})
 
     def _docx_blocks(self, job):
         if not job:

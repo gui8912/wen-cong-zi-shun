@@ -197,12 +197,22 @@ def main(argv=None):
     if dup:
         issues.append(("编号疑似重复", f"{dup[:8]}"))
 
-    # 4. low-confidence lines
+    # 4. low-confidence lines —— 同时把低置信"向上传播"到文档级结论：
+    #    只要有一页存在未解决的低置信行，报告首屏就要显式点名那一页，
+    #    而不是让用户翻到明细才看见。（借鉴 docuglean「任一块低置信→整类标低」）
     low = [l for l in audit.get("lines", []) if not l.get("dropped")
            and float(l.get("score", 1.0)) < args.min_score]
+    low_pages = sorted({int(l.get("page") or 0) for l in low if l.get("page")})
+    low_by_page: dict = {}
+    for l in low:
+        pg = int(l.get("page") or 0)
+        if pg:
+            low_by_page[str(pg)] = low_by_page.get(str(pg), 0) + 1
     if low:
         sample = [(l.get("page"), l.get("text", "")[:30], l.get("score")) for l in low[:10]]
-        issues.append(("低置信行需逐行核对", f"{len(low)} 行 (score<{args.min_score}): {sample}"))
+        issues.append(("低置信行需逐行核对",
+                       f"{len(low)} 行 (score<{args.min_score}) 分布在 "
+                       f"{len(low_pages)} 页 {low_pages}: {sample}"))
 
     # 5. possible broken sentences: consecutive short paragraphs that join into a full sentence
     broken = []
@@ -229,15 +239,31 @@ def main(argv=None):
     deco = audit.get("decorative") or {}
     deco_total = sum(sum(int(v.get(k, 0) or 0) for k in ("rot", "pale", "seal"))
                      for v in deco.values() if isinstance(v, dict))
+    # 按业务类别汇总（前端着色 / 报告首屏都要用）
+    deco_kinds: dict = {}
+    for v in deco.values():
+        if isinstance(v, dict):
+            for k, n in (v.get("kinds") or {}).items():
+                deco_kinds[k] = deco_kinds.get(k, 0) + int(n or 0)
+    kind_label = {"watermark": "水印", "shading": "浅灰底纹", "seal": "印章残字"}
+    kind_str = "、".join(f"{kind_label.get(k, k)} {n}" for k, n in sorted(deco_kinds.items()))
+    low_banner = ""
+    if low:
+        low_banner = (f"- ⚠️ 未解决低置信: {len(low)} 行，分布在 {len(low_pages)} 页 "
+                      f"{low_pages}（须逐行核对后才能交付）")
     lines = [
         "# PDF→Word 交付前自检报告", "",
         f"- 输入 Word: `{docx}`",
         f"- 底稿: `{aj}`",
         f"- 页数: {page_count} | 正文段: {len(paras)} | 表格: {table_count} | 标题: {headings}",
         f"- 低置信阈值: {args.min_score}",
-        (f"- 装饰层剔除: {deco_total} 处（斜向水印/浅灰底纹/红章残字，明细见下）"
-         if deco_total else "- 装饰层剔除: 0 处"), "",
+        (f"- 装饰层剔除: {deco_total} 处"
+         + (f"（{kind_str}）" if kind_str else "（斜向水印/浅灰底纹/红章残字）")
+         + "，明细见下") if deco_total else "- 装饰层剔除: 0 处",
     ]
+    if low_banner:
+        lines.append(low_banner)
+    lines.append("")
     if not issues:
         lines += ["## 结论", "", "✅ 未发现明显问题。仍建议对复杂页面人工抽查。"]
     else:
@@ -249,14 +275,19 @@ def main(argv=None):
 
     if deco:
         lines += ["", "## 装饰层剔除（不计入交付件）", "",
-                  "| 页 | 斜向水印 | 浅灰底纹 | 红章残字 | 样例 |", "|---|---|---|---|---|"]
+                  "| 页 | 水印 | 浅灰底纹 | 印章残字 | 分类合计 | 样例 |",
+                  "|---|---|---|---|---|---|"]
         for pg, v in sorted(deco.items(), key=lambda kv: str(kv[0])):
             if not isinstance(v, dict):
                 continue
             ex = v.get("examples") or []
-            exs = "、".join("%s(%s)" % (e.get("text", ""), e.get("why", "")) for e in ex[:3])
-            lines.append("| %s | %s | %s | %s | %s |"
-                         % (pg, v.get("rot", 0), v.get("pale", 0), v.get("seal", 0), exs))
+            exs = "、".join("%s(%s)" % (e.get("text", ""), e.get("kind", e.get("why", "")))
+                            for e in ex[:3])
+            ks = v.get("kinds") or {}
+            ksum = "、".join(f"{kind_label.get(k, k)} {n}" for k, n in sorted(ks.items()))
+            lines.append("| %s | %s | %s | %s | %s | %s |"
+                         % (pg, v.get("rot", 0), v.get("pale", 0), v.get("seal", 0),
+                            ksum or "—", exs))
         lines += ["", "判据（只认渲染图，不认模板）：与全页中位角差 8°~60° 判斜排"
                   "（45° 水印命中，竖排正文落在 90° 之外不动）；墨色灰阶 ≥170 且全页墨不淡 判浅灰；"
                   "彩色墨且不成水平行（角度不对齐或置信度低）判印章环形残字。"
@@ -307,6 +338,10 @@ def main(argv=None):
             "headings": headings,
             "dropped_lines": len(dropped),
             "min_score": args.min_score,
+            # 低置信向上传播：文档级结论里显式带出页码与分布，前端首屏即可提示
+            "low_confidence": {"count": len(low), "pages": low_pages,
+                               "by_page": low_by_page},
+            "decorative_kinds": deco_kinds,
             "issues": [{"title": t, "detail": str(d)} for t, d in issues],
             "hidden": hidden,
             "decorative": deco,

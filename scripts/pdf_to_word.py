@@ -36,7 +36,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import fitz  # PyMuPDF
 import numpy as np
@@ -62,6 +62,11 @@ try:                                    # 有框表：以印刷框线重建行�
     import table_grid
 except Exception:
     table_grid = None
+
+try:                                    # 复杂图形（流程图/示意图）：检测后截图插入
+    import figure_detect
+except Exception:
+    figure_detect = None
 
 
 # ----------------------------------------------------------------------------- data
@@ -106,6 +111,7 @@ class Block:
     y1: float = 0.0
     h: float = 0.0       # first-line height (canonical px), used for heading grading
     level: int = 0       # 0 = body text, 1..4 = Heading 1..4
+    img: str = ""        # kind='figure' 时的截图路径（SVG/PNG）
 
 
 # ----------------------------------------------------------------------------- html table
@@ -239,6 +245,23 @@ def _render(page, dpi: int = 300) -> np.ndarray:
     elif pix.n == 1:
         img = np.repeat(img, 3, axis=2)
     return img
+
+
+def _crop_figure(doc, page_idx: int, box: Sequence[float], out_png: str,
+                 dpi: int = CANON_DPI, pad: float = 8.0) -> bool:
+    """按 canonical 300dpi box 从原页裁出图形区，存 PNG。返回是否成功。"""
+    try:
+        page = doc[page_idx]
+        k = 72.0 / float(CANON_DPI)
+        r = fitz.Rect((box[0] - pad) * k, (box[1] - pad) * k,
+                      (box[2] + pad) * k, (box[3] + pad) * k)
+        pix = page.get_pixmap(matrix=fitz.Matrix(dpi / 72.0, dpi / 72.0),
+                              clip=r, alpha=False)
+        os.makedirs(os.path.dirname(out_png), exist_ok=True)
+        pix.save(out_png)
+        return True
+    except Exception:
+        return False
 
 
 def _quad_box(quad):
@@ -691,45 +714,41 @@ def process_text_page(page, idx: int, force_ocr: bool, ocr, table_mode: str,
 
 
 # ----------------------------------------------------------------------------- scan page
-def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
-                      debug: bool, borderless: bool = True,
-                      render_dpi: int = CANON_DPI) -> Tuple[List[Line], List[Table]]:
-    img = _render(page, dpi=render_dpi)
-    ph, pw = img.shape[:2]
-    lines: List[Line] = []
-    tables: List[Table] = []
-    table_boxes: List[Tuple[int, int, int, int]] = []
-    deco_stats: dict = {}
+# --------------------------------------------------------------------------- 策略注册表
+# 借鉴 myocr / omniparse 的分层与路由：把「OCR 引擎」和「表格还原」登记成
+# 可按名字切换的策略。当前只有一套实现（rapidocr + ruled-grid→rapid-table），
+# 但主流程不再写死类名——将来加 VLM 档 / 别的表格模型，只需 register，不动主流程。
+OCR_STRATEGIES: dict = {}
+TABLE_STRATEGIES: dict = {}
+TABLE_CHAINS = {
+    "auto": ("ruled-grid", "rapid-table"),
+    "grid-only": ("ruled-grid",),
+    "model-only": ("rapid-table",),
+}
 
-    # 红色印章是否在图像层涂白：默认**不涂**。实测药监那枚章里除了环形乱码，
-    # 还压着一条水平清晰的"2023年02月02日"，正是"备案日期"的取值——涂白等于把
-    # 真数据删掉。环形字（每个字都斜着排）交给行级判据处理就够了：
-    # 彩色墨 + 角度不对齐 / 置信度低 -> 丢；彩色墨 + 水平且读得清 -> 留。
-    stamp_regions: List[dict] = []
-    if deco_filter is not None and getattr(deco_filter, "WHITEN_STAMPS", False):
-        try:
-            img, stamp_regions = deco_filter.whiten_red_stamps(img)
-        except Exception as e:
-            if debug:
-                print(f"[page {idx+1}] stamp whiten failed: {e}")
 
-    if table_mode == "full" or idx in full_pages:
-        table_boxes = [(0, 0, pw, ph)]
-    elif table_mode == "auto":
-        table_boxes = _detect_table_boxes(img)
+def register_ocr(name):
+    def deco(fn):
+        OCR_STRATEGIES[name] = fn
+        return fn
+    return deco
 
-    ocr_img = img
-    if ocr is None:
-        raise RuntimeError("rapidocr unavailable")
 
-    res = ocr(ocr_img)
+def register_table(name):
+    def deco(fn):
+        TABLE_STRATEGIES[name] = fn
+        return fn
+    return deco
+
+
+@register_ocr("rapidocr")
+def _ocr_rapidocr(ocr, img):
+    """默认的本地 RapidOCR（PP-OCRv6）识别，返回带 quad/score 的 items。"""
+    res = ocr(img)
     boxes = _as_list(getattr(res, "boxes", None))
     txts = _as_list(getattr(res, "txts", None))
     scores = _as_list(getattr(res, "scores", None))
-
-    # 装饰层过滤（斜向水印 / 浅灰底纹 / 印章残字）在全页尺度上判定，
-    # 判据见 deco_filter：角度对不齐、墨色浅到不像墨、彩色且不成行。
-    raw_items = []
+    out = []
     for li, (box, txt) in enumerate(zip(boxes, txts)):
         if not str(txt).strip():
             continue
@@ -739,16 +758,138 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
                 sc = float(scores[li])
             except (TypeError, ValueError):
                 sc = 0.0
-        raw_items.append({"text": str(txt), "quad": box, "score": sc})
-    if deco_filter is not None and raw_items:
+        out.append({"text": str(txt), "quad": box, "score": sc})
+    return out
+
+
+def _run_ocr(ocr, img, strategy="rapidocr"):
+    fn = OCR_STRATEGIES.get(strategy) or OCR_STRATEGIES["rapidocr"]
+    return fn(ocr, img)
+
+
+# --------------------------------------------------------------------------- 三层流水线
+def _preprocess_page(page, idx, debug, render_dpi):
+    """层一：渲染 + 图像层预处理（印章涂白，默认关闭）。返回 (img, ph, pw, stamp_regions)。"""
+    img = _render(page, dpi=render_dpi)
+    ph, pw = img.shape[:2]
+    stamp_regions: List[dict] = []
+    # 默认不涂白：实测药监章里压着一条水平清晰的「2023年02月02日」，
+    # 正是「备案日期」取值；涂白等于删真数据。环形残字交给行级判据处理。
+    if deco_filter is not None and getattr(deco_filter, "WHITEN_STAMPS", False):
         try:
-            ann = deco_filter.annotate(raw_items, img)
-            kept, deco_stats = deco_filter.filter_items(ann)
+            img, stamp_regions = deco_filter.whiten_red_stamps(img)
         except Exception as e:
             if debug:
-                print(f"[page {idx+1}] deco filter failed: {e}")
-            kept, deco_stats = raw_items, {}
-        raw_items = kept
+                print(f"[page {idx+1}] stamp whiten failed: {e}")
+    return img, ph, pw, stamp_regions
+
+
+def _filter_deco(raw_items, img, debug, idx):
+    """层三后处理的一部分：装饰层过滤。返回 (kept, deco_stats)。"""
+    if deco_filter is None or not raw_items:
+        return raw_items, {}
+    try:
+        ann = deco_filter.annotate(raw_items, img)
+        return deco_filter.filter_items(ann)
+    except Exception as e:
+        if debug:
+            print(f"[page {idx+1}] deco filter failed: {e}")
+        return raw_items, {}
+
+
+@register_table("ruled-grid")
+def _table_ruled_grid(crop, cres, debug, idx, bi):
+    """框线定行策略：印刷框线 → 行列 → OCR 行落格。失败返回 None。"""
+    if table_grid is None or cres is None:
+        return None
+    citems = []
+    for b, t, sc in zip(_as_list(getattr(cres, "boxes", None)),
+                        _as_list(getattr(cres, "txts", None)),
+                        _as_list(getattr(cres, "scores", None))):
+        if not str(t).strip():
+            continue
+        try:
+            fsc = float(sc)
+        except (TypeError, ValueError):
+            fsc = 0.0
+        citems.append({"text": str(t), "quad": b, "score": fsc})
+    if not citems:
+        return None
+    gitems = citems
+    if deco_filter is not None:
+        try:
+            gitems, _cs = deco_filter.filter_items(deco_filter.annotate(citems, crop))
+        except Exception:
+            gitems = citems
+    try:
+        ginfo = table_grid.reconstruct(crop, gitems, debug=debug)
+    except Exception as e:
+        if debug:
+            print(f"[page {idx+1}] grid rebuild failed: {e}")
+        return None
+    if ginfo and ginfo["rows"]:
+        if debug:
+            print(f"[page {idx+1}] table {bi}: ruled-grid "
+                  f"{ginfo['n_rows']}x{ginfo['n_cols']} assigned={ginfo['assigned']} "
+                  f"rescued={ginfo.get('rescued', 0)}")
+        return ginfo["rows"]
+    return None
+
+
+@register_table("rapid-table")
+def _table_rapid_table(cpath, cres, debug, idx, bi):
+    """表格模型策略：SLANETPlus 出结构。框线策略失败时才用。"""
+    if cres is None:
+        return None
+    try:
+        from rapid_table import RapidTable, RapidTableInput, ModelType
+        if not hasattr(process_scan_page, "_rt"):
+            process_scan_page._rt = RapidTable(
+                RapidTableInput(model_type=ModelType.SLANETPLUS))
+        ocr_res = [(getattr(cres, "boxes", None),
+                    getattr(cres, "txts", None),
+                    getattr(cres, "scores", None))]
+        out = process_scan_page._rt(cpath, ocr_results=ocr_res)
+        htmls = _as_list(getattr(out, "pred_htmls", None))
+        return html_to_rows(htmls[0]) if htmls else []
+    except Exception as e:
+        if debug:
+            print(f"[page {idx+1}] table {bi} failed: {e}")
+        return None
+
+
+def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
+                      debug: bool, borderless: bool = True,
+                      render_dpi: int = CANON_DPI,
+                      ocr_strategy: str = "rapidocr",
+                      table_strategy: str = "auto") -> Tuple[List[Line], List[Table]]:
+    # 层一：渲染 + 图像预处理
+    img, ph, pw, stamp_regions = _preprocess_page(page, idx, debug, render_dpi)
+    lines: List[Line] = []
+    tables: List[Table] = []
+    table_boxes: List[Tuple[int, int, int, int]] = []
+    deco_stats: dict = {}
+
+    if table_mode == "full" or idx in full_pages:
+        table_boxes = [(0, 0, pw, ph)]
+    elif table_mode == "auto":
+        table_boxes = _detect_table_boxes(img)
+        # 流程图常被投影法误判为表格（框线看着像 4 行 1 列）。
+        # 用矢量形状特征把这类区域交还给图形截图流水线。
+        if figure_detect is not None and table_boxes:
+            try:
+                table_boxes = figure_detect.reject_figure_table_boxes(
+                    page, table_boxes, debug=debug)
+            except Exception:
+                pass
+
+    if ocr is None:
+        raise RuntimeError("rapidocr unavailable")
+
+    # 层二：OCR（策略可切）
+    raw_items = _run_ocr(ocr, img, ocr_strategy)
+    # 层三：装饰层过滤（在全页尺度上判定：角度对不齐 / 墨色浅 / 彩色不成行）
+    raw_items, deco_stats = _filter_deco(raw_items, img, debug, idx)
     if deco_stats:
         deco_stats["stamps"] = stamp_regions
 
@@ -764,12 +905,8 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
 
     if table_boxes:
         import cv2
-        from rapid_table import RapidTable, RapidTableInput, ModelType
-        if not hasattr(process_scan_page, "_rt"):
-            process_scan_page._rt = RapidTable(
-                RapidTableInput(model_type=ModelType.SLANETPLUS))
-        rt = process_scan_page._rt
         tmpdir = tempfile.gettempdir()
+        chain = TABLE_CHAINS.get(table_strategy, TABLE_CHAINS["auto"])
         for bi, (bx0, by0, bx1, by1) in enumerate(table_boxes):
             crop = img[by0:by1, bx0:bx1]
             if crop.size == 0:
@@ -784,56 +921,17 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
             except Exception as e:
                 if debug:
                     print(f"[page {idx+1}] table {bi} ocr failed: {e}")
-
-            # ① 先按印刷框线重建：框线是排版事实，比模型猜的行边界可靠
-            #    （模型把"格子第一行"漏掉、"格子最后一行"推到下一格，见 table_grid 注释）
-            citems = []
-            if cres is not None:
-                for b, t, sc in zip(_as_list(getattr(cres, "boxes", None)),
-                                    _as_list(getattr(cres, "txts", None)),
-                                    _as_list(getattr(cres, "scores", None))):
-                    if not str(t).strip():
-                        continue
-                    try:
-                        fsc = float(sc)
-                    except (TypeError, ValueError):
-                        fsc = 0.0
-                    citems.append({"text": str(t), "quad": b, "score": fsc})
-            if table_grid is not None and citems:
-                gitems = citems
-                if deco_filter is not None:
-                    try:
-                        gitems, _cs = deco_filter.filter_items(
-                            deco_filter.annotate(citems, crop))
-                    except Exception:
-                        gitems = citems
-                try:
-                    ginfo = table_grid.reconstruct(crop, gitems, debug=debug)
-                except Exception as e:
-                    ginfo = None
-                    if debug:
-                        print(f"[page {idx+1}] grid rebuild failed: {e}")
-                if ginfo and ginfo["rows"]:
-                    rows = ginfo["rows"]
-                    source = "ruled-grid"
-                    if debug:
-                        print(f"[page {idx+1}] table {bi}: ruled-grid "
-                              f"{ginfo['n_rows']}x{ginfo['n_cols']} "
-                              f"assigned={ginfo['assigned']}")
-
-            # ② 框线检不出（或重建结果不合理）就退回表格模型
-            if not rows and cres is not None:
-                try:
-                    ocr_res = [(getattr(cres, "boxes", None),
-                                getattr(cres, "txts", None),
-                                getattr(cres, "scores", None))]
-                    out = rt(cpath, ocr_results=ocr_res)
-                    htmls = _as_list(getattr(out, "pred_htmls", None))
-                    rows = html_to_rows(htmls[0]) if htmls else []
-                except Exception as e:
-                    if debug:
-                        print(f"[page {idx+1}] table {bi} failed: {e}")
-                    rows = []
+            # 按注册策略链逐个尝试，先成功的采纳（默认框线定行 → 表格模型兜底）
+            for sname in chain:
+                fn = TABLE_STRATEGIES.get(sname)
+                if fn is None:
+                    continue
+                got = (fn(crop, cres, debug, idx, bi) if sname == "ruled-grid"
+                       else fn(cpath, cres, debug, idx, bi))
+                if got:
+                    rows = got
+                    source = sname
+                    break
             tables.append(Table(idx, by0, by1, rows, source,
                                 x0=bx0, x1=bx1))
 
@@ -1054,9 +1152,10 @@ def _grade_headings(blocks: List[Block], med_h: float) -> int:
 # ----------------------------------------------------------------------------- page cache
 def _cache_tag(args) -> str:
     # v2: 装饰层过滤 + 框线重建上线，旧缓存不可复用（那时会把水印读成正文）
-    return (f"v2-dpi{args.dpi}-{args.table_mode}-"
+    return (f"v3-dpi{args.dpi}-{args.table_mode}-"
             f"{'nobl' if args.no_borderless else 'bl'}-"
-            f"{'small' if args.fast_ocr else 'medium'}-r{args.retry_low_score:g}")
+            f"{'small' if args.fast_ocr else 'medium'}-r{args.retry_low_score:g}-"
+            f"o{getattr(args, 'ocr_strategy', 'rapidocr')}-t{getattr(args, 'table_strategy', 'auto')}")
 
 
 def _cache_path(cache_dir: str, idx: int, tag: str) -> str:
@@ -1136,7 +1235,11 @@ def _merge_two_passes(old_ls: List[Line], new_ls: List[Line],
                 ln.text, ln.score = ol.text, ol.score
                 adopted += 1
     for j, ol in enumerate(old_ls):
-        if j in used or ol.score < 0.95 or not ol.text.strip():
+        # 回补 old 独有的行：不能按 0.95 卡分数。实测「02日」压在章上，
+        # 高 DPI 重试那遍读不到、300dpi 那遍读到但只有 0.86——旧阈值会把它
+        # 静默删掉。只要文本有效且没被任何新行覆盖，就一律回补，低置信
+        # 交给 audit 标记复核，绝不在合并阶段丢字。
+        if j in used or not ol.text.strip():
             continue
         if any(ov(ol, nl) >= 0.3 for nl in new_ls):
             continue
@@ -1186,7 +1289,66 @@ def _reading_order(lines: List[Line], med_h: float) -> List[Line]:
     return out
 
 
+def _mode_of(values: List[float], tol: float = 0.12, min_n: int = 3) -> Optional[float]:
+    """一组正数的众数：按相对容差聚类，取最大簇的中位数。
+
+    样本不足就返回 None，让调用方回退到全局阈值。借鉴 pdfsyntax 的做法——
+    阈值来自文档自身统计，而不是写死的常量；但少行页统计不稳，必须留回退。
+    """
+    vals = sorted(float(v) for v in values if v and v > 0)
+    if len(vals) < min_n:
+        return None
+    best: List[float] = []
+    i = 0
+    while i < len(vals):
+        j = i + 1
+        while j < len(vals) and vals[j] - vals[i] <= max(1.0, vals[i] * tol):
+            j += 1
+        cluster = vals[i:j]
+        if len(cluster) > len(best):
+            best = cluster
+        i = j
+    return float(np.median(best)) if best else None
+
+
+def _page_typography(lines: List[Line], global_h: float) -> Dict[int, Dict[str, float]]:
+    """按页统计排版众数（行高 / 行距 / 左边界），取代全局常量。
+
+    思路来自 desgeeko/pdfsyntax：字号、行距、字宽都应该从**这份文档自己**
+    统计出来。这里只取三样能直接用于断行的量：
+      - h      : 行高众数（OCR 框高度）
+      - pitch  : 同列相邻行的 y0 差众数（真正的行距，比行高稳定）
+      - left   : 行左边界众数（判首行缩进用）
+    每页样本不够就整页不写入，调用方回退到全局阈值——少行页众数不稳，
+    宁可维持老行为，不许它把段落合错。
+    """
+    by_page: Dict[int, List[Line]] = {}
+    for ln in lines:
+        by_page.setdefault(ln.page, []).append(ln)
+    out: Dict[int, Dict[str, float]] = {}
+    for pg, ls in by_page.items():
+        hs = [l.y1 - l.y0 for l in ls]
+        h_mode = _mode_of(hs, min_n=6)
+        pitches: List[float] = []
+        for a, b in zip(ls, ls[1:]):
+            if a.col != b.col or b.page != a.page:
+                continue
+            d = b.y0 - a.y0
+            if 0.3 * global_h <= d <= 3.0 * global_h:
+                pitches.append(d)
+        p_mode = _mode_of(pitches, min_n=8)
+        lefts = [l.x0 for l in ls]
+        l_mode = _mode_of(lefts, tol=0.08, min_n=6)
+        if h_mode is None and p_mode is None:
+            continue
+        out[pg] = {"h": h_mode or global_h,
+                   "pitch": p_mode or (global_h * 1.65 / 1.35),
+                   "left": l_mode if l_mode is not None else float(np.median(lefts))}
+    return out
+
+
 def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
+
     """Merge OCR lines into paragraphs.
 
     Two geometric indicators (as marker does for in-line fragments, transposed
@@ -1201,6 +1363,9 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
     if not usable:
         return []
     usable = _reading_order(usable, median_height)
+    # 每页自己的排版众数；样本不足的页不在表内，自动回退全局中位行高。
+    # 回退值换算成"行距众数"口径，等价于老代码的 pitch_ratio < 1.65。
+    typo = _page_typography(usable, median_height)
     blocks: List[Block] = []
     cur: List[Line] = []
 
@@ -1227,11 +1392,23 @@ def lines_to_paragraphs(lines: List[Line], median_height: float) -> List[Block]:
         # unreliable: OCR boxes grow to cover descenders (g/y/p) or punctuation,
         # which makes tight English text look like a paragraph break. Pitch
         # between successive baselines is stable across scripts and fonts.
-        pitch_ratio = (ln.y0 - prev.y0) / max(1.0, median_height)
+        m = typo.get(ln.page)
+        if m is not None:
+            pitch_base = m["pitch"]
+            h_base = m["h"]
+            left_base = m["left"]
+        else:
+            # 少行页 / 统计不稳：换算到众数口径，等价于老代码 @1.65
+            pitch_base = median_height * 1.65 / 1.35
+            h_base = median_height
+            left_base = cur[0].x0
+        pitch_ratio = (ln.y0 - prev.y0) / max(1.0, pitch_base)
         h_ov = _h_overlap_ratio(ln, prev)
-        indent = ln.x0 - cur[0].x0
-        indented = indent > max(12.0, median_height * 0.9)
-        close = pitch_ratio < 1.65
+        indent = ln.x0 - left_base
+        indented = indent > max(12.0, h_base * 0.9)
+        # 行距众数口径下 @1.35 ≈ 老口径 @1.65（pitch≈1.22×行高）；
+        # 回退页的 pitch_base 已按老口径放大，故两者共用同一阈值。
+        close = pitch_ratio < 1.35
         aligned = h_ov >= 0.55
         # 同一视觉行（基线几乎相同）上的两块，多半是"标签 + 右对齐取值"，
         # 左右并排但横向不重叠，按断行判据会被拆成两段——这里直接认成一段。
@@ -1307,6 +1484,21 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
                     val = row[ci] if ci < len(row) else ""
                     tbl.cell(ri, ci).text = val
             doc.add_paragraph()
+        elif b.kind == "figure" and b.img and os.path.isfile(b.img):
+            # 复杂图形（流程图/示意图）：截图原样插入对应阅读顺序位置，
+            # 宽度按原图占页宽比例缩放，最多占满正文宽度。
+            try:
+                from docx.shared import Inches
+                w_in = 6.0
+                if b.x0 and b.x1 and b.x1 > b.x0:
+                    # canonical 300dpi px -> inch
+                    w_in = min(6.0, max(1.5, (b.x1 - b.x0) / 300.0))
+                p = doc.add_paragraph()
+                p.alignment = 1  # center
+                p.add_run().add_picture(b.img, width=Inches(w_in))
+                doc.add_paragraph()
+            except Exception:
+                pass
     doc.save(out_path)
 
 
@@ -1327,6 +1519,10 @@ def main(argv=None):
     ap.add_argument("--table-pages", default="", help="1-based pages to treat as full tables, e.g. 1,3-5")
     ap.add_argument("--no-borderless", action="store_true",
                     help="disable borderless (no ruling lines) table reconstruction")
+    ap.add_argument("--ocr-strategy", default="rapidocr",
+                    help="registered OCR strategy name (default rapidocr)")
+    ap.add_argument("--table-strategy", default="auto",
+                    choices=sorted(TABLE_CHAINS), help="table strategy chain (default auto)")
     ap.add_argument("--audit-json", default="", help="dump per-line OCR底稿 JSON to this path for line-by-line verification")
     ap.add_argument("--retry-low-score", type=float, default=0.90,
                     help="page-level cascade: re-OCR a page at --retry-dpi when more than 15%% of its "
@@ -1335,6 +1531,10 @@ def main(argv=None):
                     help="render dpi for the retry pass (default 400)")
     ap.add_argument("--cache-dir", default="",
                     help="reuse per-page OCR results from this dir (page-level checkpointing)")
+    ap.add_argument("--no-figures", action="store_true",
+                    help="disable complex-figure screenshot insertion (flowcharts/diagrams)")
+    ap.add_argument("--figure-min-area", type=float, default=1.0,
+                    help="minimum figure area fraction of page (default 1%%)")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1387,7 +1587,9 @@ def main(argv=None):
         else:
             ls, ts = process_scan_page(page, idx, ocr, args.table_mode, full_pages,
                                        args.debug, borderless=not args.no_borderless,
-                                       render_dpi=args.dpi)
+                                       render_dpi=args.dpi,
+                                       ocr_strategy=args.ocr_strategy,
+                                       table_strategy=args.table_strategy)
             deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
             # 页面级置信度回落：只有"多数行都糊"的页才值得付双倍代价重跑
             if args.retry_low_score > 0 and args.retry_dpi > args.dpi and ls:
@@ -1397,7 +1599,9 @@ def main(argv=None):
                           f"{args.retry_dpi}dpi", flush=True)
                     ls2, ts2 = process_scan_page(page, idx, ocr, args.table_mode, full_pages,
                                                  args.debug, borderless=not args.no_borderless,
-                                                 render_dpi=args.retry_dpi)
+                                                 render_dpi=args.retry_dpi,
+                                                 ocr_strategy=args.ocr_strategy,
+                                                 table_strategy=args.table_strategy)
                     deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
                     ok, why = _retry_verdict(ls, ts, ls2, ts2)
                     if not ok:
@@ -1419,6 +1623,57 @@ def main(argv=None):
     # 页高从 pt 换成同一套像素，跨页判定才不会拿两种单位互相比较。
     scale_ref = CANON_DPI / 72.0
     adj_h = page_h_med * scale_ref
+
+    # ---------------------------------------------------------- 复杂图形截图
+    # 流程图 / 示意图：信息在框和连线上，OCR 只会拆出一堆孤立短段。
+    # 用 PDF 矢量绘图 + 嵌入图检测图形区，原样截图插入 Word 对应位置。
+    all_figures: List[Dict[str, Any]] = []
+    fig_dir = os.path.join(os.path.dirname(out), "figures")
+    if not args.no_figures and figure_detect is not None:
+        for idx in range(total):
+            pw = widths[idx] * scale_ref if idx < len(widths) else adj_h * 0.707
+            ph = heights[idx] * scale_ref if idx < len(heights) else adj_h
+            tboxes = [[t.x0, t.y0, t.x1, t.y1] for t in all_tables if t.page == idx]
+            txt_lines = [{"text": l.text,
+                          "box": [l.x0, l.y0, l.x1, l.y1]}
+                         for l in all_lines if l.page == idx and not l.drop]
+            try:
+                figs = figure_detect.detect_figures(doc[idx], pw, ph, tboxes,
+                                                    text_lines=txt_lines, debug=args.debug)
+            except Exception as e:
+                if args.debug:
+                    print(f"[figure] page {idx+1} detect failed: {e}")
+                figs = []
+            for fi, fg in enumerate(figs):
+                box = fg["box"]
+                area_frac = ((box[2] - box[0]) * (box[3] - box[1])) / max(1.0, pw * ph)
+                if area_frac < args.figure_min_area / 100.0:
+                    continue
+                png = os.path.join(fig_dir, f"p{idx+1:03d}_f{fi+1}.png")
+                if not _crop_figure(doc, idx, box, png):
+                    continue
+                # 图内文字已原样在截图里，从正文流剔除，避免"框内字 + 截图"两遍。
+                # 标 drop 而非物理删除，base.json 里仍可查（丢字留痕），
+                # 且这些文本会出现在 figure 记录的 caption 字段里。
+                cap = []
+                # 只有矢量流程图才吞图内文字；嵌入图（插图）一律保留其上的正文，
+                # 绝不与正文争字——公章上压着日期，删了就是丢真数据。
+                if fg.get("source") == "vector":
+                    for ln in all_lines:
+                        if ln.page != idx or ln.drop:
+                            continue
+                        cx, cy = (ln.x0 + ln.x1) / 2, (ln.y0 + ln.y1) / 2
+                        if box[0] <= cx <= box[2] and box[1] <= cy <= box[3]:
+                            ln.drop = True
+                            cap.append(ln.text)
+                all_figures.append({"page": idx + 1, "box": box, "img": png,
+                                    "source": fg.get("source", ""),
+                                    "shapes": fg.get("shapes", 0),
+                                    "caption": "".join(cap)[:120]})
+                print(f"[page {idx+1}] figure {fi+1}: {fg.get('source')} "
+                      f"box={box} caption={''.join(cap)[:20]!r} "
+                      f"-> {os.path.basename(png)}", flush=True)
+
     _drop_header_footer(all_lines, adj_h, args.debug)
 
     heights_px = [ln.y1 - ln.y0 for ln in all_lines if not ln.drop]
@@ -1430,6 +1685,12 @@ def main(argv=None):
     for t in all_tables:
         # 表格与段落必须同一套坐标系，否则表格永远被排到页尾（原来这里多乘了一次 scale_ref）
         blocks.append(Block(t.y0, "table", rows=t.rows, page=t.page, x0=t.x0, x1=t.x1, y1=t.y1))
+    for fg in all_figures:
+        # 图形落在文字流之上会造成"框内文字被 OCR 成孤立短段 + 截图"两遍。
+        # 这里不删原行（丢字红线），只在同位置放截图；逐页对照里能看到两者关系。
+        bx = fg["box"]
+        blocks.append(Block(bx[1], "figure", page=fg["page"] - 1,
+                            x0=bx[0], x1=bx[2], y1=bx[3], img=fg["img"]))
     # (page, column, heading-first, y) -- headings hoisted to the top of the page,
     # columns read left-to-right so multi-column pages stop interleaving.
     blocks.sort(key=lambda b: (b.page, b.col, 0 if b.elevated else 1, b.y0))
@@ -1462,6 +1723,8 @@ def main(argv=None):
             # 被当作装饰层剔除的东西（斜向水印/浅灰底纹/红章残字），逐页记账，
             # 自检报告里会写明——静默丢字是红线，必须留痕。
             "decorative": {str(k + 1): v for k, v in deco_pages.items() if v},
+            # 复杂图形截图：页码 / box / 截图路径 / 来源，逐件留痕
+            "figures": all_figures,
         }
         ap_path = os.path.abspath(args.audit_json)
         os.makedirs(os.path.dirname(ap_path), exist_ok=True)
@@ -1473,6 +1736,7 @@ def main(argv=None):
     write_docx(blocks, out)
     print(f"OK -> {out}")
     print(f"pages={total} paragraphs={len(paras)} tables={len(all_tables)} "
+          f"figures={len(all_figures)} "
           f"lines_dropped={sum(1 for l in all_lines if l.drop)} "
           f"headings={graded} merged_tables={merged_tables} cache_hits={hit} "
           f"elapsed={time.time()-t0:.1f}s")

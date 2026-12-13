@@ -147,11 +147,20 @@ def reconstruct(crop: np.ndarray, items: Sequence[Dict[str, Any]],
     return info
 
 
-def _fill(ys: List[float], xs: List[float], vert, items) -> Dict[str, Any]:
-    """把 OCR 行按中心点落进"框线围出来的格子"。
+EXPAND_MAX = 0.20       # 列框最多随内容扩张 20%（防吞相邻列）
 
-    落格只认几何，不认文字——所以"格子第一行/最后一行"再也不会被切到隔壁。
-    若某一行缺了某条竖线（合并单元格），把这段合并区里的文字全部放进最左那格。
+
+def _fill(ys: List[float], xs: List[float], vert, items) -> Dict[str, Any]:
+    """把 OCR 行落进框线围出的格子；落格只认几何，不认文字。
+
+    比最初版多两处（借鉴 table-transformer 的列框扩张/未归列兜底）：
+
+    1. **多级表头 / 合并单元格归最左父列**：若一条 OCR 行的 x 跨度压在两条
+       竖线之上（跨了多个 active 区间），按"累计宽度"把它归到覆盖起点那一列
+       （最左父列），不再按中心点塞进中间列——否则表头层级会错位。
+    2. **未归列词二次兜底**：第一遍落在所有边界之外的词不直接丢，先收进
+       unknown；等列框按已落格内容扩张（最多 20% 列宽）后再判一次重叠归列。
+       判不回来的才丢，并记账，便于 debug 看落格率。
     """
     import bisect
     n_r = len(ys) - 1
@@ -165,7 +174,10 @@ def _fill(ys: List[float], xs: List[float], vert, items) -> Dict[str, Any]:
 
     cells: List[List[List[Tuple[float, float, str]]]] = [
         [[] for _ in range(n_c)] for _ in range(n_r)]
+    unknown: List[Tuple[Dict[str, Any], int]] = []
     assigned = 0
+    col_ext: List[Optional[List[float]]] = [None] * n_c  # [min_x0, max_x1] 随内容扩张
+
     for it in items:
         x0, y0, x1, y1 = it["box"]
         cy = (y0 + y1) / 2.0
@@ -181,23 +193,52 @@ def _fill(ys: List[float], xs: List[float], vert, items) -> Dict[str, Any]:
                 ri = n_r - 1
             else:
                 continue
-        # 该行里真正画出来的竖线才算边界（合并单元格）
         band = (ys[ri], ys[ri + 1])
         active = [xs[0]] + [x for x in xs[1:-1] if _rule_present(vert, band, x)] + [xs[-1]]
-        ai = bisect.bisect_right(active, cx) - 1
-        if ai < 0:
-            if cx < active[0] - tol_x:
-                continue
-            ai = 0
-        elif ai > len(active) - 2:
-            if cx > active[-1] + tol_x:
-                continue
-            ai = len(active) - 2
-        # 这段边界对应的最左一个全局列
+
+        # 越界判定：整段都在最左/最右边界之外 -> 先收进 unknown 二次兜底
+        if cx < active[0] - tol_x or cx > active[-1] + tol_x:
+            unknown.append((it, ri))
+            continue
+
+        li = max(0, min(len(active) - 2, bisect.bisect_right(active, x0 + 1.0) - 1))
+        rj = max(0, min(len(active) - 2, bisect.bisect_right(active, x1 - 1.0) - 1))
+        if rj > li:
+            # 跨多个 active 区间：合并单元格 / 多级表头 -> 归最左父列
+            ai = li
+        else:
+            ai = max(0, min(len(active) - 2, bisect.bisect_right(active, cx) - 1))
+
         gi = bisect.bisect_left(xs, active[ai] - 1.0)
         gi = max(0, min(n_c - 1, gi))
         cells[ri][gi].append((y0, x0, str(it["text"])))
         assigned += 1
+        ext = col_ext[gi]
+        if ext is None:
+            col_ext[gi] = [float(x0), float(x1)]
+        else:
+            ext[0] = min(ext[0], float(x0))
+            ext[1] = max(ext[1], float(x1))
+
+    # 二次兜底：列框按已落内容扩张（限 20% 列宽），再判越界词该进哪一列
+    rescued = 0
+    for it, ri in unknown:
+        x0, x1 = float(it["box"][0]), float(it["box"][2])
+        best: Optional[Tuple[float, int]] = None
+        for ci in range(n_c):
+            base = xs[ci + 1] - xs[ci]
+            ext = col_ext[ci]
+            lo, hi = (ext if ext else (xs[ci], xs[ci + 1]))
+            pad = max(4.0, base * EXPAND_MAX)
+            lo, hi = lo - pad, hi + pad
+            ov = min(x1, hi) - max(x0, lo)
+            if ov > 0 and (best is None or ov > best[0]):
+                best = (ov, ci)
+        if best is not None:
+            cells[ri][best[1]].append((it["box"][1], x0, str(it["text"])))
+            assigned += 1
+            rescued += 1
+
     rows: List[List[str]] = []
     for r in cells:
         out = []
@@ -205,5 +246,6 @@ def _fill(ys: List[float], xs: List[float], vert, items) -> Dict[str, Any]:
             c = sorted(c)
             out.append(_join([t for _y, _x, t in c]))
         rows.append(out)
-    return {"rows": rows, "assigned": assigned,
+    return {"rows": rows, "assigned": assigned, "rescued": rescued,
+            "unknown": len(unknown) - rescued,
             "ys": [round(y, 1) for y in ys], "xs": [round(x, 1) for x in xs]}

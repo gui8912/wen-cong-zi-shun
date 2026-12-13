@@ -714,10 +714,14 @@ function loadPages() {
     '<div class="ovlbar">' +
       '<label><input type="checkbox" id="ovLine" checked> 文字行</label>' +
       '<label><input type="checkbox" id="ovTable" checked> 表格框</label>' +
+      '<label><input type="checkbox" id="ovDeco" checked> 装饰层剔除</label>' +
       '<label><input type="checkbox" id="ovOnly"> 只看异常</label>' +
       '<span class="lg"><i style="background:#ef5b5b"></i>丢弃(页眉页码)</span>' +
       '<span class="lg"><i style="background:#eab308"></i>低置信</span>' +
       '<span class="lg"><i style="background:#22c9a0"></i>表格</span>' +
+      '<span class="lg"><i style="background:#a855f7"></i>水印</span>' +
+      '<span class="lg"><i style="background:#38bdf8"></i>底纹</span>' +
+      '<span class="lg"><i style="background:#f43f5e"></i>印章残字</span>' +
     "</div>" +
     '<div class="pv"><div><div class="full"><div class="pagewrap">' +
     '<img id="bigPage" src="/api/jobs/' + S.cur.id + "/page/" + S.page + '">' +
@@ -740,7 +744,7 @@ function loadPages() {
   $("#pvPrev").onclick = () => go(S.page - 1);
   $("#pvNext").onclick = () => go(S.page + 1);
   $("#pvNum").onchange = (e) => go(+e.target.value || 1);
-  ["ovLine", "ovTable", "ovOnly"].forEach((id) => { $("#" + id).onchange = drawOverlay; });
+  ["ovLine", "ovTable", "ovDeco", "ovOnly"].forEach((id) => { $("#" + id).onchange = drawOverlay; });
   drawOverlay();
 }
 
@@ -755,9 +759,25 @@ async function drawOverlay() {
   if (S.page !== page || S.cur.id !== id) return;   // 翻页太快，丢弃过期响应
   const showLine = $("#ovLine") && $("#ovLine").checked;
   const showTable = $("#ovTable") && $("#ovTable").checked;
+  const showDeco = !$("#ovDeco") || $("#ovDeco").checked;
   const onlyOdd = $("#ovOnly") && $("#ovOnly").checked;
   svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
   let h = "";
+  // 装饰层剔除：水印紫 / 浅灰底纹蓝 / 印章残字红，虚线框区别于文字行
+  if (showDeco && d.deco) {
+    const dc = { watermark: "#a855f7", shading: "#38bdf8", seal: "#f43f5e" };
+    d.deco.forEach((r) => {
+      if (!r.box) return;
+      const [x0, y0, x1, y1] = r.box;
+      const col = dc[r.kind] || "#a855f7";
+      const tip = (r.kind || r.why || "deco") + ": " + (r.text || "");
+      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+        '" height="' + Math.max(1, y1 - y0) + '" fill="' + col + '" fill-opacity="0.12"' +
+        ' stroke="' + col + '" stroke-width="1.4" stroke-dasharray="6 4"' +
+        ' vector-effect="non-scaling-stroke" opacity="0.85"><title>' +
+        String(tip).replace(/[<>&]/g, "") + '</title></rect>';
+    });
+  }
   if (showTable) {
     d.tables.forEach((t) => {
       if (!t.box) return;
