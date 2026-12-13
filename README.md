@@ -153,4 +153,5 @@ work/<任务id>/
 
 ## 许可
 
-MIT，见 `LICENSE`。上面表格里的第三方代码片段仍适用其原始许可，分发时须一并保留。
+MIT，见 `LICENSE`。上表中第三方代码片段的原始许可（Apache-2.0 / MIT）继续适用，
+分发时须一并保留 `THIRD-PARTY-NOTICES.md`。
