@@ -254,7 +254,16 @@
   }
   .ov-bar[hidden],.ov-res[hidden]{display:none}
   .ov-bar .grow{flex:1}
+  .ov-bar #ovInfo{
+    min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
   .ov-bar .cnt{color:#22c9a0;font-variant-numeric:tabular-nums}
+  .ov-bar .ov-mode{
+    flex:none;height:22px;padding:0 4px;border-radius:5px;font-size:11px;
+    background:var(--pp-pg-bg,#0f141b);color:var(--pp-bar-fg,#dfe6f0);
+    border:1px solid var(--pp-bar-line,#2a3340);outline:none;cursor:pointer;
+  }
+  .ov-bar .ov-mode.wipe{color:#f0b429;border-color:#5a4a1c}
   .ov-res{
     position:absolute;left:12px;right:12px;bottom:12px;z-index:6;
     background:var(--pp-bar,#12171e);border:1px solid var(--pp-bar-line,#2a3340);border-radius:9px;
@@ -516,11 +525,16 @@
         </select>
       </div>
       <div class="ov-bar" id="ovBar" hidden>
-        <span id="ovInfo">拖动框可移动 / 改大小，空白处拖 = 圈新框，Shift 点 = 多选</span>
+        <span id="ovInfo" title="拖动框可移动 / 改大小；空白处拖 = 圈新框；Shift 点 = 多选">拖动移框 · 拖角改大小 · 空白处拖出新框</span>
         <div class="grow"></div>
         <span class="cnt" id="ovCnt"></span>
-        <button class="btn ghost sm" id="ovAll" title="把本页识别框全部选中">本页全选</button>
-        <button class="btn ghost sm" id="ovNone">取消选择</button>
+        <button class="btn ghost sm" id="ovUndo" hidden title="把右栏恢复成清空前">撤销清空</button>
+        <select id="ovMode" class="ov-mode" title="重识别后，右栏原有内容怎么处理">
+          <option value="replace" selected>只换选中段</option>
+          <option value="wipe">清空本页重填</option>
+        </select>
+        <button class="btn ghost sm" id="ovAll" title="把本页识别框全部选中">全选</button>
+        <button class="btn ghost sm" id="ovNone" title="取消所有选择">不选</button>
         <button class="btn sm" id="ovGo" title="只识别选中的框（回车型 dpi，独立于整页识别）">重识别选中</button>
       </div>
       <div class="ed-scroll" id="leftScroll">
@@ -577,6 +591,7 @@ const S = {
   blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
   ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
+  ovMode: "replace", ovUndo: null,
 };
 
 function toast(msg, bad) {
@@ -784,6 +799,9 @@ async function openJob(id) {
   $("#ovBar").hidden = true;
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
+  S.ovUndo = null;
+  const ub = $("#ovUndo");
+  if (ub) ub.hidden = true;
   $("#ovResTxt").value = "";
   loadOvGeo();
   $("#editorView").hidden = false;
@@ -1024,6 +1042,34 @@ function loadOvGeo() {
   });
 }
 
+/* 重识别的两种落地方式：
+   replace = 只换选中框覆盖的段落（默认，不碰别的）
+   wipe    = 清空本页右栏再按识别结果重填（整页都识别错了才用，清空前存快照可撤销）
+   选择记在本机，下次打开还是这个模式。 */
+function paintOvMode() {
+  const sel = $("#ovMode");
+  if (sel) {
+    sel.value = S.ovMode;
+    sel.classList.toggle("wipe", S.ovMode === "wipe");
+  }
+}
+
+function loadOvMode() {
+  let m = "replace";
+  try { m = localStorage.getItem("wc.ovMode") || "replace"; } catch (e) {}
+  S.ovMode = m === "wipe" ? "wipe" : "replace";
+  paintOvMode();
+}
+
+function setOvMode(m) {
+  S.ovMode = m === "wipe" ? "wipe" : "replace";
+  try { localStorage.setItem("wc.ovMode", S.ovMode); } catch (e) {}
+  paintOvMode();
+  if (S.ovMode === "wipe") {
+    toast("清空本页重填：只保留这几块的结果，其余段落会清空（可撤销）", true);
+  }
+}
+
 function saveOvGeo() {
   try { localStorage.setItem(ovStoreKey(), JSON.stringify(S.ovGeo)); } catch (e) {}
 }
@@ -1131,7 +1177,8 @@ function paintOv(page) {
 function updateOvBar() {
   const n = S.ovSel.size;
   const c = $("#ovCnt");
-  if (c) c.textContent = n ? "已选 " + n + " 框" : "未选框";
+  // 串行识别每框约 0.4 秒：框一多就要好几秒，先把预估时间亮出来
+  if (c) c.textContent = n ? "已选 " + n + " 框" + (n > 2 ? " · 约 " + Math.ceil(n * 0.45) + "s" : "") : "未选框";
   const go = $("#ovGo");
   if (!go) return;
   // 按钮永不禁用：没选中时点了也要有话说，禁用的按钮只会让人以为功能坏了
@@ -1303,6 +1350,61 @@ function flashBlock(i) {
   setTimeout(() => el.classList.remove("flash"), 1200);
 }
 
+/* 右栏某页的段落输入框。DOM 顺序就是阅读顺序；表格格不算，
+   清空表格或往表里填字都不是这里该替用户决定的事。 */
+function pageFields(page) {
+  return $$("#paper .blk")
+    .filter((b) => +b.dataset.page === page)
+    .map((b) => b.querySelector("textarea.edp"))
+    .filter(Boolean);
+}
+
+/* 清空本页重填：段落结构不变（段数不增不减），只把内容换掉。
+   清空前存快照，工具条上给「撤销清空」——清空是破坏性动作，不能只靠 toast 道歉。 */
+function wipePageAndFill(page, texts) {
+  const fields = pageFields(page);
+  if (!fields.length) return { fields: 0, texts: texts.length };
+  S.ovUndo = { page, snap: fields.map((t) => [t, t.value]) };
+  fields.forEach((t) => { t.value = ""; });
+  texts.forEach((s, i) => { if (i < fields.length) fields[i].value = s; });
+  // 框比段落多（一页里圈了十几行，段只有几个）：多出来的并到最后一段，
+  // 宁可挤在一起也不能悄悄丢掉——丢字比排版难看严重得多。
+  if (texts.length > fields.length) {
+    const last = fields[fields.length - 1];
+    const rest = texts.slice(fields.length).join("\n");
+    last.value = last.value ? last.value + "\n" + rest : rest;
+  }
+  fields.forEach(autoGrow);
+  markDirtySoon();
+  const btn = $("#ovUndo");
+  if (btn) { btn.hidden = false; btn.textContent = "撤销清空"; }
+  return { fields: fields.length, texts: texts.length };
+}
+
+function undoWipe() {
+  const u = S.ovUndo;
+  if (!u) { toast("没有可撤销的清空", true); return; }
+  u.snap.forEach(([t, v]) => { if (t && t.isConnected) { t.value = v; autoGrow(t); } });
+  S.ovUndo = null;
+  const btn = $("#ovUndo");
+  if (btn) btn.hidden = true;
+  markDirtySoon();
+  toast("已恢复到清空前");
+}
+
+/* 定位不到段落的识别结果：补到该页最后一段末尾。
+   重复的不加——同一个框连点两次，不该越贴越多。 */
+function appendToPageEnd(page, text) {
+  const fields = pageFields(page);
+  if (!fields.length) return null;
+  const last = fields[fields.length - 1];
+  last.value = (last.value ? last.value + "\n" : "") + text;
+  autoGrow(last);
+  markDirtySoon();
+  if (last.dataset.i != null) flashBlock(+last.dataset.i);
+  return last;
+}
+
 /* 结果面板：把"没能自动写进右栏"的几条摆出来，逐条给原因和一个去处（写到光标所在段）。
    以前只弹一句 2.8 秒就消失的 toast，定位失败时用户看到的就是"点了没反应"。 */
 function showOvRes(list, note) {
@@ -1374,6 +1476,10 @@ async function ovReocr() {
   const go2 = $("#ovGo");
   if (go2) { go2._busy = true; go2.disabled = true; go2.textContent = "识别中…"; }
   S.ovMiss = [];
+  const t0 = performance.now();
+  const tick = setInterval(() => {
+    if (go2) go2.textContent = "识别中 " + ((performance.now() - t0) / 1000).toFixed(1) + "s";
+  }, 200);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 150000);
   try {
@@ -1382,12 +1488,30 @@ async function ovReocr() {
       body: JSON.stringify({ page, boxes: keys.map((k) => ovGeom(k)) }), signal: ctl.signal,
     });
     const items = r.items || [];
-    let hit = 0;
+    // 框按阅读顺序排（上到下、左到右）：一次框选多行时，填写顺序不该是点选顺序
+    const seq = keys
+      .map((k, i) => ({ i, g: ovGeom(k) || [0, 0, 0, 0] }))
+      .sort((a, b) => (a.g[1] - b.g[1]) || (a.g[0] - b.g[0]))
+      .map((o) => o.i);
+    const secs = r.elapsed != null ? "，" + r.elapsed + "s" : "";
+
+    if (S.ovMode === "wipe") {
+      const texts = seq.map((i) => (items[i].text || "").trim()).filter(Boolean);
+      if (!texts.length) { toast("框里没识别出字，右栏没动" + secs, true); return; }
+      const w = wipePageAndFill(page, texts);
+      if (!w.fields) { toast("右栏这一页没有可填的段落", true); return; }
+      let msg = "已清空第 " + page + " 页并填入 " + Math.min(w.fields, w.texts) + " 段";
+      if (w.texts > w.fields) msg += "（另 " + (w.texts - w.fields) + " 块并到末段）";
+      toast(msg + "（可撤销），记得保存修订" + secs);
+      return;
+    }
+
+    let hit = 0, appended = 0, droppedAppended = 0;
     const missed = [], touched = [];
-    items.forEach((it, idx) => {
+    seq.forEach((idx) => {
       const key = keys[idx];
       const line = ovLineOf(key);
-      const txt = (it.text || "").trim();
+      const txt = (items[idx].text || "").trim();
       if (!txt) {
         missed.push({ key, text: "（框里没识别出字）", why: "框里没字：圈得太小或圈到空白区" });
         return;
@@ -1401,12 +1525,18 @@ async function ovReocr() {
         if (own && own === normChars(line ? line.text : txt)) out = txt;
       }
       if (out == null) {
-        const why = !target
-          ? (line && line.dropped
-              ? "这行转换时被判成页眉/页脚丢弃了，成稿里没有它"
-              : "成稿里找不到和这行对得上的段落")
-          : "定位到了段落，但右栏里没有对应的输入框";
-        missed.push({ key, text: txt, why });
+        // 定位不上不等于丢掉：这段字右栏里确实没有，就补到本页末尾（重复的不补）
+        const nn = normChars(txt);
+        const dup = nn.length > 4 && pageFields(page).some((t) => normChars(t.value).indexOf(nn) >= 0);
+        if (dup) { missed.push({ key, text: txt, why: "右栏里已经有这段文字，没重复加" }); return; }
+        const last = appendToPageEnd(page, txt);
+        if (last) {
+          appended++;
+          touched.push(+last.dataset.i);
+          // 页眉/页脚行在上一步转换时就被判定丢弃了，补进正文只是权宜：得让用户知道
+          if (line && line.dropped) droppedAppended++;
+        }
+        else missed.push({ key, text: txt, why: "这一页右栏没有段落可放" });
         return;
       }
       ta.value = out;
@@ -1414,15 +1544,21 @@ async function ovReocr() {
       hit++;
       touched.push(target.i);
     });
-    if (hit) {
+    if (hit || appended) {
       markDirtySoon();
-      scrollToBlock(touched[0]);
-      touched.forEach(flashBlock);
+      if (touched.length) { scrollToBlock(touched[0]); touched.forEach(flashBlock); }
     }
-    if (missed.length) showOvRes(missed, hit ? "另有没写进右栏的" : "没写进右栏");
-    const secs = r.elapsed != null ? "，" + r.elapsed + "s" : "";
-    if (hit) toast("已替换 " + hit + " 处，记得保存修订" + secs);
-    else toast(missed.length ? "没写进右栏，原因和结果都在左下面板" + secs : "框里没识别出字" + secs, true);
+    if (missed.length) showOvRes(missed, hit || appended ? "另有没写进右栏的" : "没写进右栏");
+    if (hit || appended) {
+      let msg = hit ? "已替换 " + hit + " 处" : "";
+      if (appended) {
+        msg += (msg ? "，" : "") + appended + " 处补到本页末尾";
+        if (droppedAppended) msg += "（其中 " + droppedAppended + " 处原本被判成页眉/页脚，请确认要不要留）";
+      }
+      toast(msg + "，记得保存修订" + secs);
+    } else {
+      toast(missed.length ? "没写进右栏，原因和结果都在左下面板" + secs : "框里没识别出字" + secs, true);
+    }
   } catch (e) {
     const msg = e && e.name === "AbortError"
       ? "识别超时（150s 没回音），已放弃——再点一次会重起识别进程"
@@ -1430,6 +1566,7 @@ async function ovReocr() {
     toast(msg, true);
   } finally {
     clearTimeout(timer);
+    clearInterval(tick);
     if (go2) go2._busy = false;
     updateOvBar();
   }
@@ -1876,6 +2013,8 @@ $("#pgList").addEventListener("dblclick", (e) => {
   ovReocr();
 });
 $("#ovGo").onclick = ovReocr;
+$("#ovMode").onchange = (e) => setOvMode(e.target.value);
+$("#ovUndo").onclick = undoWipe;
 $("#ovAll").onclick = () => {
   const d = S.ovData[S.page];
   if (!d) return;
@@ -1954,6 +2093,7 @@ bindDrop();
 bindPaste();
 bindSplit();
 initPaper();
+loadOvMode();
 health();
 loadJobs();
 setInterval(() => { if ($("#editorView").hidden) loadJobs(); }, 5000);

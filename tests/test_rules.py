@@ -633,7 +633,7 @@ class TestOcrRegion(unittest.TestCase):
         self.assertIn("识别超时", html)                     # 请求超时
         self.assertIn("AbortController", html)
         # 失败不再只有 2.8 秒的 toast：要落到面板，逐条写原因，并给出路
-        self.assertIn("这行转换时被判成页眉/页脚丢弃了", html)
+        self.assertIn("页眉/页脚", html)
         self.assertIn("function writeToCursor", html)
         self.assertIn('id="ovResList"', html)
         with open(os.path.join(ROOT, "app", "server.py"), encoding="utf-8") as f:
@@ -641,6 +641,38 @@ class TestOcrRegion(unittest.TestCase):
         # 常驻进程读 stdout 必须带超时，否则一次卡住就是永久"识别中…"
         self.assertIn("OCR_CALL_TIMEOUT", srv)
         self.assertIn("box.get(timeout=timeout)", srv)
+
+
+    def test_wipe_mode_is_optional_and_reversible(self):
+        """清空右栏必须是可选的一种模式，不能替用户做主，而且必须能撤销。
+
+        用户问的是"重识别是不是该清空右边"——答案是"可以，但得让人自己选"：
+        默认只换选中框覆盖的段落，整页都识别错了才切到清空重填；
+        清空是破坏性的，清空前一定存快照，工具条上要给撤销入口。
+        """
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        # 两种模式并存，默认 replace
+        self.assertIn('id="ovMode"', html)
+        self.assertIn('<option value="replace" selected>', html)
+        self.assertIn('<option value="wipe">', html)
+        self.assertIn('S.ovMode === "wipe"', html)
+        # 选择要记住（下次打开还是这个模式）
+        self.assertIn('localStorage.setItem("wc.ovMode"', html)
+        self.assertIn("function loadOvMode", html)
+        # 清空前存快照 + 撤销入口
+        self.assertIn("function wipePageAndFill", html)
+        self.assertIn("S.ovUndo = { page, snap:", html)
+        self.assertIn("function undoWipe", html)
+        self.assertIn('id="ovUndo"', html)
+        # 只清本页，不碰别的页
+        self.assertIn("function pageFields", html)
+        self.assertIn("+b.dataset.page === page", html)
+        # 一次框选多行时按阅读顺序填，不按点选顺序
+        self.assertIn("(a.g[1] - b.g[1]) || (a.g[0] - b.g[0])", html)
+        # 定位不到不再丢进面板了事：补到本页末尾，且重复的不补
+        self.assertIn("function appendToPageEnd", html)
+        self.assertIn("const dup = nn.length > 4", html)
 
 
 class TestClearJobs(unittest.TestCase):
