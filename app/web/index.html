@@ -63,8 +63,8 @@
   .drop .t{margin-top:8px;font-weight:600}
   .drop .s{color:var(--dim2);font-size:12px;margin-top:2px}
   .file{
-    display:none;align-items:center;gap:10px;background:#131a23;border:1px solid var(--line);
-    border-radius:10px;padding:10px 12px;margin-top:10px;
+    display:none;align-items:center;flex-wrap:wrap;gap:10px;background:#131a23;
+    border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px;
   }
   .file.show{display:flex}
   .file .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
@@ -88,6 +88,18 @@
   }
   .switch input:checked+i{background:rgba(79,140,255,.35)}
   .switch input:checked+i:after{transform:translateX(17px);background:var(--accent)}
+  /* 同批提示：一行说完"跟哪份一样、沿用了什么"，并留一个反悔的出口 */
+  .file .lay{
+    flex:1 0 100%;margin-top:2px;padding:8px 9px;border-radius:8px;font-size:11.5px;line-height:1.6;
+    color:#cfd8e4;background:#12241f;border:1px solid #1f4a3f;
+  }
+  .file .lay[hidden]{display:none}
+  .file .lay b{color:#7ee0c0;font-weight:600}
+  .file .lay .lay-x{
+    display:inline-block;margin-top:3px;background:none;border:0;padding:0;cursor:pointer;
+    font:inherit;font-size:11px;color:#8fa0b5;text-decoration:underline;text-underline-offset:2px;
+  }
+  .file .lay .lay-x:hover{color:#c3cdda}
   .hint{color:var(--dim2);font-size:11.5px;line-height:1.5;margin-top:4px}
 
   .btn{
@@ -205,6 +217,79 @@
   .issue-pop .nt{padding:7px 10px;font-size:11.5px;color:var(--dim);line-height:1.6}
   .issue-pop .nt b{color:#d6dfec;font-weight:600}
   .issue-pop .empty{padding:14px 12px;font-size:12.5px;color:var(--dim2)}
+  /* 扫描质量：和疑点分开两块——"认不准"和"本来就糊"是两件事，混在一起
+     人会跑去改字，其实该做的是重扫。 */
+  #qBadge{color:#f0b878;background:#241a10;border-color:#4a3418}
+  #qBadge:hover{background:#2f2214;border-color:#63451f}
+  #qBadge.bad{color:#ffb3b3;background:#2a1618;border-color:#5a2b31}
+  #qBadge.bad:hover{background:#341a1d;border-color:#743a41}
+  #qBadge[hidden]{display:none}
+  .pop.qual-pop{
+    position:fixed;top:0;left:0;right:auto;width:520px;
+    max-width:calc(100vw - 24px);max-height:min(64vh,560px);overflow:auto;padding:0;
+  }
+  .qual-pop .qh{
+    position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;
+    padding:8px 10px;font-size:11px;color:var(--dim2);background:#1a2029;
+    border-bottom:1px solid #2c3644;
+  }
+  .qual-pop .qh b{color:#f0b878;font-weight:600;white-space:nowrap}
+  /* 别把 .grow 一起锁死：它要 flex:1 吃掉中间的空，否则按钮被拉到整行宽 */
+  .qual-pop .qh span:not(.grow){white-space:nowrap;flex:none}
+  .qual-pop .qh .grow{flex:1 1 auto;min-width:8px}
+  .qual-pop .qh .lnk{flex:0 0 auto;width:auto;margin-left:auto}
+  .qual-pop .qh .grow{flex:1}
+  .qual-pop .qh .lnk{
+    background:none;border:0;padding:0;cursor:pointer;font-size:11px;
+    color:#f0b878;text-decoration:underline;text-underline-offset:2px;white-space:nowrap;
+  }
+  .qual-pop .adv{
+    padding:9px 12px;font-size:12.5px;line-height:1.65;color:#dfe6f0;
+    background:#161c24;border-bottom:1px solid #26303c;
+  }
+  .qual-pop .adv b{color:#f0b878}
+  .qual-pop .qr{
+    display:block;width:100%;text-align:left;background:none;border:0;cursor:pointer;
+    padding:8px 12px;border-bottom:1px solid #1e252f;color:#d6dfec;font-size:12.5px;line-height:1.6;
+  }
+  .qual-pop .qr:hover{background:#232c39}
+  .qual-pop .qr .rh{display:flex;align-items:center;gap:9px;margin-bottom:4px}
+  /* 弹层挂在 .ed-bar 里面，而 .ed-bar b 按浅色工具栏给色（米黄纸下是暗棕），
+     不显式写回来，页号在深色面板上就糊得看不清 */
+  .qual-pop .qr .rh b{color:#d6dfec;font-size:12px;font-weight:600;flex:none;white-space:nowrap}
+  /* 窄面板里 pill 曾被压成 0 宽、文字溢出去压着页号：锁内容宽，不许缩 */
+  .qual-pop .qr .lv{
+    flex:0 0 auto;min-width:max-content;white-space:nowrap;
+    font-size:10.5px;line-height:1.5;padding:1px 7px;border-radius:999px;letter-spacing:.3px;
+  }
+  .qual-pop .qr.ok .lv{color:#7ee0c0;background:#12241f;border:1px solid #1f4a3f}
+  .qual-pop .qr.warn .lv{color:#f0d089;background:#221c10;border:1px solid #3d3218}
+  .qual-pop .qr.bad .lv{color:#ffb3b3;background:#2a1618;border:1px solid #5a2b31}
+  .qual-pop .qr.blank .lv{color:#9aa7b8;background:#1b202a;border:1px solid #333d4c}
+  .qual-pop .qr .rh .pgno{
+    color:var(--dim2);font-size:11px;flex:none;white-space:nowrap;
+    margin-left:2px;padding-left:9px;border-left:1px solid #2b3543;
+  }
+  .qual-pop .qr .why{color:#c3cdda}
+  .qual-pop .qr .hint{color:#8fa0b5;font-size:11.5px;margin-top:2px}
+  .qual-pop .qr .hint:before{content:"→ ";color:#f0b878}
+  /* 疑点清单里那条"这页本来就糊"：黄底提醒，别当成又一条疑点去点 */
+  .issue-pop .qnote{
+    margin:6px 10px 8px;padding:8px 10px;border-radius:7px;font-size:11.5px;
+    line-height:1.65;color:#f2d8a8;background:#241a10;border:1px solid #4a3418;
+  }
+  .issue-pop .qnote.bad{color:#ffcccc;background:#2a1618;border-color:#5a2b31}
+  .issue-pop .qnote .lnk{
+    display:block;margin-top:4px;background:none;border:0;padding:0;cursor:pointer;
+    font-size:11px;color:#f0b878;text-decoration:underline;text-underline-offset:2px;
+  }
+  /* 页签上的质量点：不看面板也能一眼看到哪几页要留意 */
+  .pgnum .qdot{
+    display:inline-block;width:6px;height:6px;border-radius:50%;
+    margin-left:5px;vertical-align:1px;background:#f0d089;
+  }
+  .pgnum .qdot.bad{background:#ff8b8b}
+  .pgnum .qdot.blank{background:#5b6675}
   .ed-st{
     flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;
     color:#7ee0c0;background:#12241f;border:1px solid #1f4a3f;
@@ -518,6 +603,10 @@
       <div class="file" id="fileBox">
         <div class="nm" id="fileName"></div>
         <div class="meta" id="fileMeta"></div>
+        <div class="lay" id="layMatch" hidden>
+          <div class="lay-t" id="layText"></div>
+          <button class="lay-x" id="layOff" title="不沿用，按这份自己的版式重新判">改用自动判定</button>
+        </div>
       </div>
     </div>
 
@@ -618,6 +707,10 @@
         <b>原文档</b>
         <span class="pg"><span id="pgNow">1</span> / <span id="pgAll">1</span></span>
         <label class="chk"><input type="checkbox" id="ovChk" autocomplete="off"> 识别框</label>
+        <div class="popwrap">
+          <button class="ed-chip" id="qBadge" hidden title="这页扫描质量行不行">—</button>
+          <div class="pop qual-pop" id="qPop"></div>
+        </div>
         <div class="grow"></div>
         <select id="zoomSel" title="缩放">
           <option value="fit" selected>适应宽度</option>
@@ -702,6 +795,8 @@ const S = {
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
   ovMode: "replace",
   issues: null,
+  quality: null,                // 扫描质量体检（转换时算好，按需拉）
+  layoutFrom: null,             // 同批沿用的来源 {id, score}
   tblSel: null,
   undo: [], redo: [],          // 整栏快照栈，见 edSnap/pushUndo
 };
@@ -795,6 +890,7 @@ async function submitPdf(file) {
   });
   const up = await r.json().catch(() => ({ ok: false, error: "上传失败" }));
   if (!r.ok || !up.ok) throw new Error(up.error || "上传失败");
+  if (up.layout_match && up.layout_match.id) applyLayoutMatch(up);   // 批量时静默沿用
   return createJob({ upload_id: up.upload_id, filename: up.filename });
 }
 
@@ -813,8 +909,54 @@ async function submitImages(list) {
   return createJob({ upload_ids: ids });
 }
 
+/* 同批沿用：把上一份的表格判定填进表单，并在文件盒里留一条能反悔的说明。
+   只填"判定类"参数（表格模式/整页表页/无线表/纠偏），不动输出格式与性能选项。 */
+function applyLayoutMatch(up) {
+  const m = (up && up.layout_match) || null;
+  S.layoutFrom = null;
+  const box = $("#layMatch");
+  if (!box) return;
+  if (!m || !m.id) {
+    box.hidden = true;
+    $("#layText").textContent = "";
+    return;
+  }
+  // 只沿用"与默认不同"的那几项：后端已过滤（carry），没东西沿用时它根本不会返回匹配
+  const o = m.carry || {};
+  S.layoutFrom = { id: m.id, score: m.score };
+  box.hidden = false;
+  if (o.table_mode) $("#tableMode").value = o.table_mode;
+  if (o.table_pages !== undefined && o.table_pages !== null) $("#tablePages").value = o.table_pages;
+  if (o.borderless !== undefined) $("#borderless").checked = !!o.borderless;
+  if (o.deskew && $("#deskew")) $("#deskew").value = o.deskew;
+  const pct = Math.round((m.score || 0) * 100);
+  $("#layText").innerHTML = "同批：和《" + esc(String(m.name || "").slice(0, 22)) + "》像 "
+    + pct + "%（" + esc(m.desc || "") + "）<br>沿用它的判定："
+    + esc(layoutCarryText(o)) + "。";
+}
+
+function layoutCarryText(o) {
+  const bits = [];
+  if (o.table_mode) bits.push("表格模式 " + o.table_mode);
+  if (o.table_pages) bits.push("整页表第 " + o.table_pages + " 页");
+  if (o.borderless === false) bits.push("不做无线表重建");
+  if (o.deskew && o.deskew !== "auto") bits.push("纠偏 " + o.deskew);
+  return bits.length ? bits.join(" · ") : "与默认一致";
+}
+
+function clearLayoutMatch() {
+  S.layoutFrom = null;
+  $("#layMatch").hidden = true;
+  // 表单也恢复成默认：只说"不沿用"却不还原参数，等于悄悄继续沿用
+  $("#tableMode").value = "auto";
+  $("#tablePages").value = "";
+  $("#borderless").checked = true;
+  toast("已改用这份自己的版式判定");
+}
+
 async function createJob(payload) {
   const body = Object.assign({ opts: currentOpts() }, payload);
+  if (S.layoutFrom && payload && payload.upload_id) body.layout_from = S.layoutFrom;
   const j = await api("/api/jobs", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   });
@@ -834,6 +976,7 @@ async function upload(file) {
     S.upload = j;
     $("#fileName").textContent = j.filename;
     $("#fileMeta").textContent = j.pages + " 页 · " + j.size;
+    applyLayoutMatch(j);
     $("#fileBox").classList.add("show");
     $("#go").disabled = false;
     toast("已就绪：" + j.pages + " 页");
@@ -893,6 +1036,9 @@ function renderJobs() {
       (j.format === "md" ? "<span>Markdown</span><span>·</span>" : "") +
       "<span>" + esc(j.created) + "</span>" +
       (j.elapsed ? "<span>·</span><span>" + j.elapsed + "s</span>" : "") +
+      (j.layout_from
+        ? '<span>·</span><span title="' + esc((j.layout && j.layout.desc) || "") +
+          '">版式同《' + esc(String(j.layout_from.name || "").slice(0, 10)) + "》</span>" : "") +
       (j.summary && j.summary.audit && j.summary.audit.issues && j.summary.audit.issues.length
         ? '<span>·</span><span style="color:#eab308">' + j.summary.audit.issues.length + " 类疑点</span>" : "") +
       "</div>" +
@@ -911,6 +1057,7 @@ async function openJob(id) {
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
+  S.quality = null;         // 页质体检同理，不能拿着上一份的结论说这一份
   hideAckBar();             // 「核过」条跟着任务走，绝不能标到上一个任务上
   S.undo = []; S.redo = [];  // 撤销栈按任务算，换任务不能带着上一份的
   updateUndoBar();
@@ -1075,11 +1222,153 @@ async function loadIssues() {
 
 function closeIssuePop() { const p = $("#issuePop"); if (p) p.classList.remove("on"); }
 
-/* 把清单贴到胶囊下面，并夹在视口里：窄窗口时不能让左边跑到屏幕外 */
-function placeIssuePop() {
-  const pop = $("#issuePop"), chip = $("#edIssue");
-  if (!pop || !chip || !pop.classList.contains("on")) return;
-  const r = chip.getBoundingClientRect();
+/* ---------------- 扫描质量体检 ---------------- */
+/* 疑点清单答的是"哪几句可能认错"，这里答的是"这页本来就认不了"。
+   两者要分开：页面糊的时候逐条校对是白做，先把"重扫"这件事说清楚。 */
+async function loadQuality() {
+  const j = S.cur;
+  S.quality = null;
+  if (j && j.id && j.status !== "running" && j.status !== "queued") {
+    try { S.quality = await api("/api/jobs/" + j.id + "/quality"); }
+    catch (e) { S.quality = null; }   // 老任务没有体检文件，或原 PDF 已移走
+  }
+  renderQuality();
+  markPageQuality();
+}
+
+function qualLevels() {
+  const rows = (S.quality && S.quality.pages) || [];
+  const bad = rows.filter((r) => r.level === "bad");
+  const warn = rows.filter((r) => r.level === "warn");
+  const blank = rows.filter((r) => r.level === "blank");
+  return { rows, bad, warn, blank };
+}
+
+function renderQuality() {
+  const chip = $("#qBadge");
+  if (!chip) return;
+  const { rows, bad, warn, blank } = qualLevels();
+  if (!rows.length) { chip.hidden = true; closeQualityPop(); return; }
+  chip.hidden = false;
+  chip.classList.toggle("bad", bad.length > 0);
+  const sum = (S.quality && S.quality.summary) || {};
+  if (bad.length) {
+    chip.textContent = bad.length + " 页难认";
+    chip.title = "第 " + bad.map((r) => r.page).join("、") + " 页扫描质量不行\n"
+      + "先把这几页重扫，逐条校对剩下的才划算\n点开看每页的具体毛病";
+  } else if (warn.length) {
+    chip.textContent = warn.length + " 页勉强";
+    chip.title = "第 " + warn.map((r) => r.page).join("、") + " 页有点勉强，出错多从这几页来\n点开看每页的具体毛病";
+  } else {
+    chip.textContent = "页质正常";
+    chip.classList.remove("bad");
+    chip.title = sum.advice || "扫描质量没问题";
+  }
+  if (blank.length) {
+    chip.title += "\n另有 " + blank.length + " 页没字（" + blank.map((r) => r.page).join("、") + "），不必核";
+  }
+}
+
+function closeQualityPop() { const p = $("#qPop"); if (p) p.classList.remove("on"); }
+
+function toggleQualityPop() {
+  const pop = $("#qPop");
+  if (!pop) return;
+  if (pop.classList.contains("on")) { closeQualityPop(); return; }
+  renderQualityPop();
+  pop.classList.add("on");
+  placePopEl(pop, $("#qBadge"));
+}
+
+function renderQualityPop() {
+  const pop = $("#qPop");
+  const q = S.quality;
+  if (!q || !(q.pages || []).length) {
+    pop.innerHTML = '<div class="empty">还没读到质量体检结果。转换完会自动查一遍；老任务可以点右上「重查本页」。</div>';
+    return;
+  }
+  const sum = q.summary || {};
+  const lvName = { ok: "能认", warn: "勉强", bad: "别指望", blank: "空白页" };
+  // 表头只报"要留意的页数"和总数：三项统计并列在 520px 里会折成两行
+  const trouble = (sum.bad || 0) + (sum.warn || 0);
+  let h = '<div class="qh"><b>扫描质量</b>'
+    + (trouble ? "<span>" + trouble + " 页要留意</span>" : "<span>全部能认</span>")
+    + "<span>共 " + (sum.total || (q.pages || []).length) + " 页</span>"
+    + '<span class="grow"></span>'
+    + '<button class="lnk" data-act="recheck">重查本页</button></div>';
+  h += '<div class="adv">' + esc(sum.advice || "逐页结论如下。") + "</div>";
+  const order = { bad: 0, warn: 1, blank: 2, ok: 3 };
+  (q.pages || []).slice().sort((a, b) => (order[a.level] ?? 9) - (order[b.level] ?? 9) || a.page - b.page)
+    .forEach((r) => {
+      const lv = r.level || "ok";
+      h += '<button class="qr ' + lv + '" data-p="' + r.page + '">'
+        + '<div class="rh"><span class="lv">' + (lvName[lv] || lv) + "</span>"
+        + '<b>第 ' + r.page + " 页</b>"
+        + (r.dpi_eff ? '<span class="pgno">' + Math.round(r.dpi_eff) + "dpi</span>" : "")
+        + "</div>"
+        + '<div class="why">' + esc((r.reasons || []).join("；")) + "</div>"
+        + ((r.hints || []).length ? '<div class="hint">' + esc(r.hints.join("；")) + "</div>" : "")
+        + "</button>";
+    });
+  pop.innerHTML = h;
+  pop.querySelectorAll(".qr").forEach((b) => {
+    b.onclick = () => {
+      const p = +b.dataset.p;
+      closeQualityPop();
+      markPage(p, true);
+      toast("已翻到第 " + p + " 页");
+    };
+  });
+  const rc = pop.querySelector('[data-act="recheck"]');
+  if (rc) rc.onclick = () => recheckPageQuality(S.page);
+}
+
+/* 单页重查：原 PDF 就在手边，不必整篇重来 */
+async function recheckPageQuality(page) {
+  const j = S.cur;
+  if (!j || !j.id) return;
+  const btn = $("#qPop [data-act='recheck']");
+  if (btn) { btn.disabled = true; btn.textContent = "重查中…"; }
+  try {
+    const r = await api("/api/jobs/" + j.id + "/quality?refresh=1&page=" + (page || 1));
+    S.quality = r;
+    renderQuality();
+    markPageQuality();
+    if ($("#qPop").classList.contains("on")) renderQualityPop();
+    const row = ((r.pages || []).find((x) => x.page === (page || 1))) || {};
+    toast("第 " + (page || 1) + " 页：" + ((row.reasons || [])[0] || "已重查"));
+  } catch (e) {
+    toast("重查失败：" + e.message, true);
+  } finally {
+    const b2 = $("#qPop [data-act='recheck']");
+    if (b2) { b2.disabled = false; b2.textContent = "重查本页"; }
+  }
+}
+
+/* 页签上的点：翻页时不必开面板就知道哪页要留意 */
+function markPageQuality() {
+  const lv = {};
+  ((S.quality && S.quality.pages) || []).forEach((r) => { lv[r.page] = r.level; });
+  $$(".pgshot").forEach((d) => {
+    const num = d.querySelector(".pgnum");
+    if (!num) return;
+    const old = num.querySelector(".qdot");
+    if (old) old.remove();
+    const v = lv[+d.dataset.p];
+    if (v && v !== "ok") {
+      const i = document.createElement("i");
+      i.className = "qdot " + v;
+      i.title = v === "bad" ? "这页扫描质量不行，建议重扫"
+        : v === "warn" ? "这页有点勉强" : "这页几乎没字";
+      num.appendChild(i);
+    }
+  });
+}
+
+/* 把弹层贴到触发按钮旁边，并夹在视口里（窄窗口别滑出屏幕） */
+function placePopEl(pop, anchor) {
+  if (!pop || !anchor || !pop.classList.contains("on")) return;
+  const r = anchor.getBoundingClientRect();
   const w = pop.offsetWidth || 440;
   const h = pop.offsetHeight || 320;
   let left = r.left;
@@ -1088,13 +1377,16 @@ function placeIssuePop() {
   if (left < 12) left = 12;
   let top = r.bottom + 6;
   if (top + h > innerHeight - 12) {
-    const up = r.top - h - 6;                 // 下面放不下就翻到胶囊上面
+    const up = r.top - h - 6;
     top = up >= 12 ? up : Math.max(12, innerHeight - h - 12);
   }
   pop.style.right = "auto";
   pop.style.left = Math.round(left) + "px";
   pop.style.top = Math.round(top) + "px";
 }
+
+/* 把清单贴到胶囊下面，并夹在视口里：窄窗口时不能让左边跑到屏幕外 */
+function placeIssuePop() { placePopEl($("#issuePop"), $("#edIssue")); }
 
 function toggleIssuePop() {
   const pop = $("#issuePop");
@@ -1125,6 +1417,14 @@ function renderIssuePop() {
         : '<button class="ilink" data-act="clear">清空核对记录</button>')
       : "")
     + "</div>";
+  // 把"这页本来就糊"接进清单：不然人会一条条改，而真正该做的是重扫
+  const q = pageQualityOf();
+  if (q && (q.level === "bad" || q.level === "warn")) {
+    h += '<div class="qnote ' + q.level + '">第 ' + q.page + " 页扫描质量"
+      + (q.level === "bad" ? "不行" : "勉强") + "：" + esc((q.reasons || [])[0] || "")
+      + (q.level === "bad" ? "<br>这页的疑点多半是页糊造成的，先重扫比逐条改省事" : "")
+      + '<button class="lnk" data-act="qpage">看这一页的体检</button></div>';
+  }
   items.forEach((it, n) => {
     const line = it.kind === "low" || it.kind === "dropped";
     // 数字类疑点：字形上看不出来，标题直接给结论（跳号/对不上/全角…），不给置信度
@@ -1162,11 +1462,30 @@ function renderIssuePop() {
     bulk.onclick = () => {
       if (bulk.dataset.act === "all") {
         ackIssue(items.filter((x) => !x.acked).map((x) => x.key), true);
+      } else if (bulk.dataset.act === "qpage") {
+        gotoQualityOfPage();
       } else {
         ackIssue(items.filter((x) => x.acked).map((x) => x.key), false);
       }
     };
   }
+  const ql = $("#issuePop .qnote .lnk");
+  if (ql) ql.onclick = () => gotoQualityOfPage();
+}
+
+/* 从疑点清单跳到"这页的体检"：两件事分开显示，但路要通 */
+function gotoQualityOfPage() {
+  closeIssuePop();
+  const p = (pageQualityOf() || {}).page || S.page;
+  if (S.page !== p) { S.page = p; renderPages(); }
+  renderQualityPop();
+  $("#qPop").classList.add("on");
+  placePopEl($("#qPop"), $("#qBadge"));
+}
+
+function pageQualityOf(p) {
+  const page = p || S.page || 1;
+  return ((S.quality && S.quality.pages) || []).find((x) => x.page === page) || null;
 }
 
 /* 选中框里的那一段字。命中的是「全角数字」「12,34」这种短片段，
@@ -1340,6 +1659,7 @@ function renderPages() {
       if (w && h) img.parentElement.style.setProperty("--pg-ar", (w / h).toFixed(4));
     });
   });
+  markPageQuality();     // 页签重建成新的了，页质点得重新点一遍
 }
 
 function pageARValue() {
@@ -2055,6 +2375,7 @@ async function loadEditable() {
     $("#rStat").textContent = "";
   }
   loadIssues();      // 底稿一到就把疑点清单备好，胶囊上的数字才作数
+  loadQuality();     // 页质体检跟疑点一起到手：先知道这页能不能认，再谈哪句可疑
 }
 
 /* 回车 = 另起一段，顺手把首行缩进垫上。
@@ -2703,6 +3024,14 @@ $("#edIssue").onclick = (e) => {
   e.stopPropagation();
   toggleIssuePop();
 };
+$("#layOff").onclick = (e) => {
+  e.stopPropagation();
+  clearLayoutMatch();
+};
+$("#qBadge").onclick = (e) => {
+  e.stopPropagation();
+  toggleQualityPop();
+};
 $("#ackOk").onclick = (e) => { e.stopPropagation(); ackCurrent(); };
 $("#ackNo").onclick = (e) => { e.stopPropagation(); hideAckBar(); };
 $("#edMore").onclick = (e) => {
@@ -2715,7 +3044,9 @@ $("#edMore").onclick = (e) => {
   }
 };
 document.addEventListener("click", (e) => {
-  if (!e.target.closest(".popwrap")) { $("#edPop").classList.remove("on"); closeIssuePop(); }
+  if (!e.target.closest(".popwrap")) {
+    $("#edPop").classList.remove("on"); closeIssuePop(); closeQualityPop();
+  }
 });
 /* 识别框开/关只有这一个入口：进任务、勾选、清空都走它，
    免得复选框、工具条、叠加层、结果面板四处的状态各说各话。 */
@@ -2851,7 +3182,8 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => {
   clearTimeout(window._rz);
   window._rz = setTimeout(() => {
-    autoGrowAll(); if (S.zoom === "page") applyZoom(); placeIssuePop();
+    autoGrowAll(); if (S.zoom === "page") applyZoom();
+    placeIssuePop(); placePopEl($("#qPop"), $("#qBadge"));
   }, 200);
 });
 

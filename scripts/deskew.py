@@ -54,8 +54,22 @@ def _projection_score(mask: np.ndarray, angle: float) -> float:
 
 def estimate_skew(img_rgb: np.ndarray, max_angle: float = MAX_ANGLE) -> float:
     """返回建议旋转角（度，正值=逆时针）。0.0 表示不必转。"""
-    if img_rgb is None or getattr(img_rgb, "size", 0) == 0:
+    angle, gain = estimate_skew_raw(img_rgb, max_angle)
+    # 门槛在这里卡：小角度只添插值模糊，收益不到 2% 说明本来就是平的
+    if abs(angle) < MIN_ANGLE or gain < 1.0 + MIN_GAIN:
         return 0.0
+    return angle
+
+
+def estimate_skew_raw(img_rgb: np.ndarray,
+                      max_angle: float = MAX_ANGLE):
+    """不做阈值过滤的倾斜估计，返回 (角度, 收益倍数)。
+
+    纠偏要"宁可不动"，因此上面那个函数带三道门槛；但**体检**要的是原始结论：
+    1.2° 的值不值得转是一回事，这页到底歪没歪是另一回事，不能拿 0 去糊弄人。
+    """
+    if img_rgb is None or getattr(img_rgb, "size", 0) == 0:
+        return 0.0, 1.0
     gray = img_rgb if img_rgb.ndim == 2 else cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     h, w = gray.shape[:2]
     # 缩到长边 ~800px：角度精度足够，代价降到 1/16
@@ -66,11 +80,11 @@ def estimate_skew(img_rgb: np.ndarray, max_angle: float = MAX_ANGLE) -> float:
     mask = _ink_mask(gray)
     ink = float(mask.mean())
     if ink < MIN_INK or ink > MAX_INK:
-        return 0.0
+        return 0.0, 1.0
 
     base = _projection_score(mask, 0.0)
     if base <= 0:
-        return 0.0
+        return 0.0, 1.0
 
     # 粗扫 1°
     best_a, best_s = 0.0, base
@@ -88,11 +102,9 @@ def estimate_skew(img_rgb: np.ndarray, max_angle: float = MAX_ANGLE) -> float:
             best_a, best_s = a, s
         a += 0.1
 
-    if best_s <= base * (1.0 + MIN_GAIN):
-        return 0.0
-    if abs(best_a) < MIN_ANGLE:
-        return 0.0
-    return round(float(best_a), 2)
+    if best_s <= base:
+        return 0.0, 1.0
+    return round(float(best_a), 2), round(float(best_s / base), 3)
 
 
 def rotate_keep_size(img_rgb: np.ndarray, angle: float) -> np.ndarray:

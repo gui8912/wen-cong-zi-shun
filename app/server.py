@@ -511,6 +511,8 @@ class Job:
         self.xlsx = os.path.join(self.dir, "out.xlsx")
         self.report = os.path.join(self.dir, "自检报告.md")
         self.doubts = os.path.join(self.dir, "存疑清单.md")
+        # 扫描质量体检：转换时顺手量一遍，之后随时读盘（不重算），见 page_quality.py
+        self.quality = os.path.join(self.dir, "page_quality.json")
         self.cond = threading.Condition()
         self.events: list[dict] = []
         self.logs: list[str] = []
@@ -570,6 +572,8 @@ class Job:
             "has_changelog": os.path.isfile(self.changelog),
             "edits_count": _edits_count(self.edits),
             "format": (self.opts or {}).get("format") or "docx",
+            "layout_from": (self.opts or {}).get("layout_from") or None,
+            "layout": self.summary.get("layout") or None,
             "has_report": os.path.isfile(self.report),
             "has_doubts": os.path.isfile(self.doubts),
             "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(self.t0)),
@@ -674,6 +678,140 @@ def _verify_pages(base_json: str, limit: int = 12) -> str:
     return ",".join(str(p) for p in pages)
 
 
+def _quality_check(job, pages=None) -> dict:
+    """扫描质量体检并落盘。pages 给定时只重算那几页，其余沿用旧结论。
+
+    体检是"锦上添花"：模块缺失、渲染失败都只记一行日志，绝不挡住交付。
+    但如果它自己把任务弄挂了，用户会以为是转换坏了——所以整段包在 try 里。
+    """
+    try:
+        import page_quality
+    except Exception as e:
+        job.log(f"WARN: 体检模块不可用（{e}），跳过")
+        return {}
+    try:
+        res = page_quality.check_pdf(job.pdf_path, dpi=200, pages=pages)
+    except Exception as e:
+        job.log(f"WARN: 体检失败（{e}），跳过")
+        return {}
+    rows = res.get("pages") or []
+    if pages:
+        old = {}
+        try:
+            with open(job.quality, encoding="utf-8") as f:
+                old = {int(r.get("page") or 0): r for r in (json.load(f).get("pages") or [])}
+        except Exception:
+            old = {}
+        for r in rows:
+            old[int(r.get("page") or 0)] = r
+        rows = [old[k] for k in sorted(old) if k > 0]
+        res = {"pages": rows, "summary": page_quality.summarize(rows)}
+    try:
+        with open(job.quality, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        job.log(f"WARN: 体检结果写盘失败（{e}）")
+    return res
+
+
+def _quality_summary(path: str) -> dict:
+    """只取整篇结论（列表页/任务卡要显示）；文件不在就当没体检过。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("summary") or {}
+    except Exception:
+        return {}
+
+
+# --------------------------------------------------------------------------- #
+# 版式记忆：同批材料共用一套判定
+# --------------------------------------------------------------------------- #
+LAYOUTS: dict = {}       # jid -> {"fp":指纹, "opts":判定参数, "name":文件名, "at":时间}
+
+
+def _layout_path(job) -> str:
+    return os.path.join(job.dir, "layout.json")
+
+
+def _save_job_layout(job) -> dict:
+    """转换完把"这份长什么样 + 实际用了哪些判定"记下来，供同批文件匹配。"""
+    try:
+        import layout_profile
+    except Exception:
+        return {}
+    try:
+        fp = layout_profile.fingerprint(job.pdf_path)
+    except Exception as e:
+        job.log(f"WARN: 版式指纹没算出来（{e}）")
+        return {}
+    if not fp:
+        return {}
+    rec = {"fp": fp, "opts": {k: (job.opts or {}).get(k) for k in layout_profile.CARRY_KEYS},
+           "name": job.filename, "at": time.strftime("%Y-%m-%d %H:%M"),
+           "desc": layout_profile.describe(fp),
+           "applied": (job.opts or {}).get("layout_from") or None}
+    try:
+        with open(_layout_path(job), "w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=1)
+        LAYOUTS[job.id] = rec
+    except Exception as e:
+        job.log(f"WARN: 版式记录写盘失败（{e}）")
+    return rec
+
+
+def _load_layouts():
+    """启动时把历史任务的版式记录装进内存：匹配要在上传那一瞬间完成，不能现读盘。"""
+    try:
+        import layout_profile  # noqa: F401
+    except Exception:
+        return
+    for jid in list(JOBS.keys()):
+        p = os.path.join(WORK_DIR, jid, "layout.json")
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+            if rec.get("fp"):
+                LAYOUTS[jid] = rec
+        except Exception:
+            continue
+
+
+def _match_layout(fp: dict, exclude: str = "") -> dict:
+    """找同批里最像的一份。返回 {id, score, name, desc, opts} 或 {}。"""
+    if not fp or not LAYOUTS:
+        return {}
+    try:
+        import layout_profile
+    except Exception:
+        return {}
+    best, best_score = None, 0.0
+    for jid, rec in LAYOUTS.items():
+        if jid == exclude or not rec.get("fp"):
+            continue
+        # 只跟"完成了的任务"比：转换失败的 opts 是默认值，没有参考价值
+        job = JOBS.get(jid)
+        if job is not None and job.status != "done":
+            continue
+        try:
+            sc = layout_profile.similarity(fp, rec["fp"])
+        except Exception:
+            continue
+        if sc > best_score:
+            best, best_score = jid, sc
+    if not best or best_score < 0.86:
+        return {}
+    rec = LAYOUTS[best]
+    carry = layout_profile.carry_opts(rec.get("fp") or {}, rec.get("opts") or {})
+    # 无可沿用的判定就不报"同批"：没有实际作用，只会让人以为记忆生效了
+    if not carry:
+        return {}
+    return {"id": best, "score": best_score, "name": rec.get("name") or best,
+            "desc": rec.get("desc") or "", "opts": rec.get("opts") or {},
+            "carry": carry, "at": rec.get("at") or ""}
+
+
 # --------------------------------------------------------------------------- #
 # 队列
 # --------------------------------------------------------------------------- #
@@ -740,7 +878,8 @@ def run_job(job: Job):
         ck = f"{fh}-{sig}"
         cdir = os.path.join(RESULT_CACHE, ck)
         cache_files = ("out.docx", "out.md", "base.json", "自检报告.md", "out.xlsx",
-                       "blocks.json", "audit_summary.json", "存疑清单.md", "verify_summary.json")
+                       "blocks.json", "audit_summary.json", "存疑清单.md", "verify_summary.json",
+                       "page_quality.json")
         # 核心件：交付件 + 底稿。md 任务的 docx 是自检载体，也必须齐。
         core = ("out.md", "out.docx", "base.json") if fmt == "md" else ("out.docx", "base.json")
         hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n)) for n in core)
@@ -752,6 +891,7 @@ def run_job(job: Job):
                 if os.path.isfile(src):
                     shutil.copy2(src, os.path.join(job.dir, n))
             job.summary["cache"] = {"hit": True, "key": ck[:16]}
+            job.summary["quality"] = _quality_summary(job.quality) if os.path.isfile(job.quality) else {}
             job.set_stage("完成（缓存命中）", 100.0)
             job.progress = 100.0
             job.status = "done"
@@ -798,6 +938,16 @@ def run_job(job: Job):
             return
         if rc != 0 or not os.path.isfile(out_path):
             raise RuntimeError(f"转换失败（退出码 {rc}），详见运行日志")
+
+        # ---- 1.5 扫描质量体检 ---------------------------------------- #
+        # 放在自检之前：自检读的是成稿，而体检读原 PDF，两者不冲突；先出结论，
+        # 后面的疑点才有"是模型不行还是原件不行"的参照。
+        job.set_stage("扫描质量体检", 66)
+        q = _quality_check(job)
+        if q:
+            job.summary["quality"] = q.get("summary") or {}
+            job.emit("quality", data=job.summary["quality"])
+            job.log("体检：" + (q["summary"].get("advice") or ""))
 
         # ---- 2. 交付前自检 ------------------------------------------- #
         sum_audit = os.path.join(job.dir, "audit_summary.json")
@@ -851,6 +1001,9 @@ def run_job(job: Job):
             except Exception as e:
                 job.log(f"WARN: 缓存写入失败（不影响交付）: {e}")
         job.summary["cache"] = {"hit": False, "key": ck[:16]}
+        lay = _save_job_layout(job)
+        if lay:
+            job.summary["layout"] = {"desc": lay.get("desc"), "source": lay.get("applied")}
         job.progress = 100.0
         job.status = "done"
         job.elapsed = round(time.time() - job.t0, 1)
@@ -996,6 +1149,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/issues$", path)
             if m:
                 return self._issues(JOBS.get(m.group(1)))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/quality$", path)
+            if m:
+                return self._quality(JOBS.get(m.group(1)), qs)
             return self._err("未找到", 404)
         except BrokenPipeError:
             return
@@ -1032,6 +1188,21 @@ class Handler(BaseHTTPRequestHandler):
                 jdir = os.path.join(WORK_DIR, jid)
                 os.makedirs(jdir, exist_ok=True)
                 opts = dict(body.get("opts") or {})
+                # 同批沿用：前端已把匹配到的判定填进表单，这里只补它没带的键，
+                # 并记下来源——界面上要写明"这份是跟着上一份判的"，判错才知道改哪。
+                lay = body.get("layout_from") or {}
+                ljid = str(lay.get("id") or "")
+                if ljid and ljid in LAYOUTS:
+                    try:
+                        import layout_profile
+                        rec = LAYOUTS[ljid]
+                        for k, v in layout_profile.carry_opts(rec.get("fp") or {},
+                                                              rec.get("opts") or {}).items():
+                            opts.setdefault(k, v)
+                        opts["layout_from"] = {"id": ljid, "score": lay.get("score") or 0,
+                                               "name": rec.get("name") or ljid}
+                    except Exception:
+                        pass
                 if img_ids:
                     # 粘贴的一组截图 = 同一份材料的分页，合成一个 PDF 一个任务
                     imgs = [_image_upload_path(u) for u in img_ids]
@@ -1203,8 +1374,19 @@ class Handler(BaseHTTPRequestHandler):
         if pages == 0:
             os.remove(tmp)
             return self._err("不是可解析的 PDF（或已加密、或 pymupdf 未装齐）", 400)
+        # 上传这一瞬间就把"同批"认出来：等用户点开始转换时再算，提示就来不及了
+        match = {}
+        try:
+            import layout_profile
+            fp = layout_profile.fingerprint(tmp)
+            match = _match_layout(fp)
+            if match:
+                match["fp"] = fp
+        except Exception:
+            match = {}
         self._json({"ok": True, "upload_id": uid, "filename": name,
-                    "pages": pages, "size": _fmt_size(total)})
+                    "pages": pages, "size": _fmt_size(total),
+                    "layout_match": match})
 
     # -- SSE --------------------------------------------------------- #
     def _sse(self, job, cursor):
@@ -1331,6 +1513,39 @@ class Handler(BaseHTTPRequestHandler):
             return False
 
     # -- 版面叠加（P1-2）：把底稿的行/表坐标喂给前端画 SVG ------------ #
+    def _quality(self, job, qs):
+        """扫描质量体检结果。默认读转换时算好的那份；refresh=1 重算。
+
+        ?page=3 只重算那一页并并回整篇——用户对着某页看着不对劲时，单页重算
+        比整篇重来快得多，也不会把别的页结论冲掉。
+        """
+        if not job:
+            return self._err("任务不存在", 404)
+        refresh = (qs.get("refresh") or ["0"])[0] not in ("", "0", "false", "no")
+        one = (qs.get("page") or [""])[0]
+        try:
+            pages = [int(one)] if one else None
+        except ValueError:
+            return self._err("page 必须是数字", 400)
+        data = None
+        if not refresh and os.path.isfile(job.quality):
+            try:
+                with open(job.quality, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+        if data is None or refresh:
+            data = _quality_check(job, pages=pages)
+            job.summary["quality"] = (data or {}).get("summary") or {}
+            if data:
+                try:
+                    job.save()
+                except Exception:
+                    pass
+        if not data:
+            return self._err("体检没能完成（原 PDF 可能已移走）", 409)
+        return self._json({"ok": True, **data})
+
     def _layout(self, job, page):
         if not job:
             return self._err("任务不存在", 404)
@@ -1804,6 +2019,7 @@ def clear_jobs() -> dict:
         deleted.append(j.id)
         with JOBS_LOCK:
             JOBS.pop(j.id, None)
+        LAYOUTS.pop(j.id, None)      # 任务没了，它的版式记忆也不能留着配给别人
     return {"ok": True, "deleted": len(deleted), "kept": kept,
             "failed": failed, "left": len(JOBS)}
 
@@ -1833,6 +2049,17 @@ def _load_existing():
             j.logs = d.get("logs") or []
             j.error = d.get("error") or ""
             j.t0 = float(d.get("created_ts") or (time.time() - float(d.get("elapsed") or 0)))
+            # 老任务没把版式摘要写进 job.json：从 layout.json 补一份，列表上才看得见
+            if not j.summary.get("layout"):
+                lp = os.path.join(WORK_DIR, name, "layout.json")
+                if os.path.isfile(lp):
+                    try:
+                        with open(lp, encoding="utf-8") as lf:
+                            lrec = json.load(lf)
+                        j.summary["layout"] = {"desc": lrec.get("desc"),
+                                               "source": lrec.get("applied")}
+                    except Exception:
+                        pass
             JOBS[name] = j
         except Exception:
             continue
@@ -1846,6 +2073,7 @@ def main():
     args = ap.parse_args()
 
     _load_existing()
+    _load_layouts()
     _ensure_workers()
     if not os.path.isfile(os.path.join(WEB_DIR, "index.html")):
         print("ERROR: 缺少 web/index.html")

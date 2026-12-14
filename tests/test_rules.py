@@ -24,7 +24,9 @@ import deco_filter
 import deskew
 import docx_style
 import md_out
+import layout_profile
 import numcheck
+import page_quality
 import para_rules
 import pdf_to_word as P
 
@@ -1625,6 +1627,299 @@ class TestAuditNumSection(unittest.TestCase):
             s = json.load(f)
         self.assertEqual(len(s["num_issues"]), 3)    # 跳号 + 金额 + 全角
         self.assertTrue(s["issues"])
+
+
+
+
+# --------------------------------------------------------------------------- #
+# 扫描质量体检
+# --------------------------------------------------------------------------- #
+def _synth_page(w=1000, h=1400, bg=252, ink=20, lines=16, blur=0, shadow=0.0):
+    """合成一页"有字的纸"：一列小方块当字，不是实心长条。
+
+    实心长条会让墨迹占比到 50%（真实公文 8~12%），Otsu 也就没有"字与底"的双峰，
+    拿它当基线会把所有阈值都校准偏——第一版就栽在这里。
+    """
+    img = np.full((h, w), bg, dtype=np.uint8)
+    top = int(h * 0.06)
+    step = max(10, int(h * 0.058))        # 行距
+    lh = max(6, int(step * 0.32))         # 字面高（12pt @150dpi 约 25px）
+    cw = max(3, int(w * 0.009))           # 笔画宽（一个"字"的宽）
+    pitch = max(cw + 3, int(w * 0.020))   # 字距
+    for i in range(lines):
+        y = top + i * step
+        if y + lh >= h:
+            break
+        x = int(w * 0.10) + (0 if i % 3 else int(w * 0.04))
+        xend = int(w * (0.86 if i % 4 else 0.62))
+        while x + cw < xend:
+            image_rect(img, (x, y, x + cw, y + lh), ink)
+            x += pitch
+    if blur:
+        import cv2
+        img = cv2.GaussianBlur(img, (0, 0), blur)
+    if shadow:
+        g = np.tile(np.linspace(1.0, 1.0 - shadow, w), (h, 1))
+        img = np.clip(img.astype(np.float32) * g, 0, 255).astype(np.uint8)
+    return np.repeat(img[:, :, None], 3, axis=2)
+
+
+def image_rect(img, rect, val):
+    x0, y0, x1, y1 = rect
+    img[max(0, y0):y1, max(0, x0):x1] = val
+
+
+class TestPageQuality(unittest.TestCase):
+    """体检只量不修：指标要能把"清晰""虚""暗""空白"分开，不能全报同一种病。
+
+    误报比漏报更伤：用户第一次看到"扫描质量差"就去重扫，结果原件是好的，
+    以后这个提示就没人信了。所以每类毛病都要有对照样本。
+    """
+
+    def test_clean_page_is_ok(self):
+        m = page_quality.measure(_synth_page(), dpi=150)
+        g = page_quality.grade(m, dpi_eff=300)
+        self.assertEqual(g["level"], "ok", g["reasons"])
+
+    def test_blank_page_not_reported_as_faint_ink(self):
+        """空白页 Otsu 会把一半像素判成墨（实测 77%），不能顺着报成"墨色太淡"。"""
+        img = np.full((800, 600, 3), 250, dtype=np.uint8)
+        m = page_quality.measure(img, dpi=150)
+        g = page_quality.grade(m, dpi_eff=300)
+        self.assertEqual(g["level"], "blank")
+        self.assertIn("几乎没有字", g["reasons"][0])
+
+    def test_low_resolution_is_bad_and_says_rescan(self):
+        m = page_quality.measure(_synth_page(), dpi=150)
+        g = page_quality.grade(m, dpi_eff=120)
+        self.assertEqual(g["level"], "bad")
+        self.assertTrue(any("120dpi" in r for r in g["reasons"]))
+        self.assertTrue(any("重扫" in h for h in g["hints"]))
+
+    def test_blur_widens_edge_not_just_darkens(self):
+        sharp = page_quality.measure(_synth_page(), dpi=150)
+        blur = page_quality.measure(_synth_page(blur=6.0), dpi=150)
+        self.assertGreater(blur["edge_w"], sharp["edge_w"] * 1.8)
+        g = page_quality.grade(blur, dpi_eff=300)
+        self.assertIn("虚", "".join(g["reasons"]))
+
+    def test_shadow_is_measured_on_the_raw_page(self):
+        """阴影是"原图暗"，平场校正会把暗抹平——所以它必须在原图上量。"""
+        m = page_quality.measure(_synth_page(shadow=0.45), dpi=150)
+        self.assertGreater(m["shadow"], 55)
+        g = page_quality.grade(m, dpi_eff=300)
+        self.assertTrue(any("明暗" in r or "不均" in r for r in g["reasons"]))
+
+    def test_flat_field_keeps_ink_ratio_sane(self):
+        """有阴影时全局 Otsu 会把暗侧整片判成墨，墨迹占比虚高。"""
+        m = page_quality.measure(_synth_page(shadow=0.45), dpi=150)
+        self.assertLess(m["ink"], 0.10)
+
+    def test_skew_is_reported_without_being_corrected(self):
+        import cv2
+        img = _synth_page()
+        rot = cv2.warpAffine(img, cv2.getRotationMatrix2D(
+            (img.shape[1] / 2, img.shape[0] / 2), 2.6, 1.0),
+            (img.shape[1], img.shape[0]), borderValue=(252, 252, 252))
+        m = page_quality.measure(rot, dpi=150)
+        g = page_quality.grade(m, dpi_eff=300)
+        self.assertTrue(abs(m["skew"]) > 1.2, m.get("skew"))
+        self.assertTrue(any("歪" in r for r in g["reasons"]))
+
+    def test_summary_advice_is_specific(self):
+        rows = [
+            {"page": 1, "level": "ok"},
+            {"page": 2, "level": "bad"},
+            {"page": 3, "level": "blank"},
+        ]
+        s = page_quality.summarize(rows)
+        self.assertEqual((s["ok"], s["bad"], s["blank"]), (1, 1, 1))
+        self.assertIn("第 2 页", s["advice"])
+        self.assertIn("这页重扫", s["advice"])     # 一页就不要说"这几页"
+        self.assertIn("空白页", s["advice"])
+
+    def test_one_bad_page_never_says_pages_plural(self):
+        s = page_quality.summarize([{"page": 7, "level": "bad"}])
+        self.assertIn("先把这页重扫", s["advice"])
+
+
+def _img_pdf(path, img, dpi):
+    import cv2
+    import fitz
+    h, w = img.shape[:2]
+    doc = fitz.open()
+    page = doc.new_page(width=w * 72.0 / dpi, height=h * 72.0 / dpi)
+    ok, buf = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    assert ok
+    page.insert_image(page.rect, stream=buf.tobytes())
+    doc.save(path)
+    doc.close()
+
+
+class TestPageQualityPdf(unittest.TestCase):
+    """PDF 侧的 dpi_eff 与整页体检：150dpi 的底图，渲染成 300 也长不出细节。"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def test_effective_dpi_read_from_embedded_image(self):
+        big = _synth_page(1654, 2339)          # A4@200dpi 的像素量
+        p = os.path.join(self.d, "a.pdf")
+        _img_pdf(p, big, 200)
+        r = page_quality.check_pdf(p, dpi=120)
+        self.assertEqual(r["pages"][0]["dpi_eff"], 200.0)
+        self.assertFalse(r["pages"][0]["vector"])
+
+    def test_low_dpi_pdf_landes_bad(self):
+        small = _synth_page(992, 1403)         # A4 只放 120dpi
+        p = os.path.join(self.d, "b.pdf")
+        _img_pdf(p, small, 120)
+        r = page_quality.check_pdf(p, dpi=120)
+        self.assertEqual(r["pages"][0]["level"], "bad")
+        self.assertTrue(any("120dpi" in x for x in r["pages"][0]["reasons"]))
+        self.assertIn("重扫", r["summary"]["advice"])
+
+    def test_vector_pdf_is_not_judged_as_blurry(self):
+        """电子版 PDF 没有嵌入图，不该按"扫描件糊"去劝人重扫。"""
+        import fitz
+        p = os.path.join(self.d, "c.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((80, 100), "Test vector page", fontname="helv", fontsize=16)
+        doc.save(p)
+        doc.close()
+        r = page_quality.check_pdf(p, dpi=120)
+        self.assertTrue(r["pages"][0]["vector"])
+        self.assertEqual(r["pages"][0]["level"], "ok")
+
+
+class TestLayoutProfile(unittest.TestCase):
+    """同批文件的版式指纹：只比版面量（纸张/版心/字号/框线/行数），不比内容。"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def _text_pdf(self, name, font=12.0, margin=80.0, table=True):
+        import fitz
+        p = os.path.join(self.d, name)
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        y = margin + 20
+        for i in range(14):
+            page.insert_text((margin, y), "Sample text line %02d" % i,
+                             fontname="helv", fontsize=font)
+            y += font * 2.0
+        if table:
+            for r in range(4):
+                page.draw_line((margin, 700 + r * 20), (520, 700 + r * 20), width=0.8)
+        doc.save(p)
+        doc.close()
+        return p
+
+    def test_text_pdf_fingerprint(self):
+        fp = layout_profile.fingerprint(self._text_pdf("a.pdf"))
+        self.assertEqual(fp["source"], "text")
+        self.assertAlmostEqual(fp["size_pt"][0], 595.0, delta=1)
+        self.assertAlmostEqual(fp["main_font"], 12.0, delta=0.6)
+        self.assertTrue(fp["ruled"])
+        self.assertTrue(fp["body_pt"])
+
+    def test_same_layout_scores_high(self):
+        a = layout_profile.fingerprint(self._text_pdf("a.pdf"))
+        b = layout_profile.fingerprint(self._text_pdf("b.pdf"))
+        self.assertGreaterEqual(layout_profile.similarity(a, b), 0.95)
+
+    def test_different_font_scores_lower(self):
+        a = layout_profile.fingerprint(self._text_pdf("a.pdf", font=12.0))
+        c = layout_profile.fingerprint(self._text_pdf("c.pdf", font=19.0, margin=110.0))
+        self.assertLess(layout_profile.similarity(a, c), 0.86)
+
+    def test_scan_pdf_gets_body_from_image(self):
+        """扫描件没有文本层：只读 text blocks 会得到空指纹，两份同批扫描件反而"不像"。"""
+        p = os.path.join(self.d, "s.pdf")
+        _img_pdf(p, _synth_page(1654, 2339), 200)
+        fp = layout_profile.fingerprint(p)
+        self.assertEqual(fp["source"], "scan")
+        self.assertTrue(fp["body_pt"])
+        self.assertGreater(fp["rows_per_page"], 5)
+        self.assertEqual(fp["dpi_eff"], 200.0)
+
+    def test_two_scans_of_same_layout_match(self):
+        p1 = os.path.join(self.d, "s1.pdf")
+        p2 = os.path.join(self.d, "s2.pdf")
+        _img_pdf(p1, _synth_page(1654, 2339), 200)
+        _img_pdf(p2, _synth_page(992, 1403), 120)     # 同版式、不同 dpi
+        self.assertGreaterEqual(
+            layout_profile.similarity(layout_profile.fingerprint(p1),
+                                      layout_profile.fingerprint(p2)), 0.86)
+
+    def test_describe_scan_does_not_claim_ruled_table(self):
+        p = os.path.join(self.d, "s.pdf")
+        _img_pdf(p, _synth_page(1000, 1400), 150)
+        txt = layout_profile.describe(layout_profile.fingerprint(p))
+        self.assertNotIn("框线表", txt)
+        self.assertIn("墨迹范围", txt)
+
+    def test_carry_opts_skips_defaults(self):
+        """全默认的判定抄过去什么也没改变，不该出现在"沿用"里骗人。"""
+        default = {"table_mode": "auto", "table_pages": "", "borderless": True, "deskew": "auto"}
+        self.assertEqual(layout_profile.carry_opts({}, default), {})
+        mixed = {"table_mode": "full", "table_pages": "3-4", "borderless": False, "deskew": "auto"}
+        self.assertEqual(layout_profile.carry_opts({}, mixed),
+                         {"table_mode": "full", "table_pages": "3-4", "borderless": False})
+
+
+class TestQualityApi(unittest.TestCase):
+    """体检要落盘、单页重查要并回整篇、坏文件不能把任务带崩。"""
+
+    def _job(self, pdf):
+        import json
+        d = os.path.dirname(pdf)
+        j = type("J", (), {
+            "pdf_path": pdf, "dir": d,
+            "quality": os.path.join(d, "page_quality.json"),
+            "logs": [],
+            "log": lambda self, m: self.logs.append(m),
+        })()
+        return j
+
+    def test_check_writes_file_and_merges_single_page(self):
+        import json
+        import server
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "a.pdf")
+        img = _synth_page(992, 1403)
+        import cv2
+        doc_imgs = [img, _synth_page(992, 1403, lines=4)]
+        import fitz
+        out = fitz.open()
+        for im in doc_imgs:
+            page = out.new_page(width=595, height=842)
+            ok, buf = cv2.imencode(".png", cv2.cvtColor(im, cv2.COLOR_RGB2BGR))
+            page.insert_image(page.rect, stream=buf.tobytes())
+        out.save(p)
+        out.close()
+        job = self._job(p)
+        r1 = server._quality_check(job)
+        self.assertEqual(len(r1["pages"]), 2)
+        self.assertTrue(os.path.isfile(job.quality))
+        # 单页重查：只算第 1 页，但整篇两页的结论都要在
+        r2 = server._quality_check(job, pages=[1])
+        self.assertEqual([x["page"] for x in r2["pages"]], [1, 2])
+        self.assertEqual(server._quality_summary(job.quality)["total"], 2)
+        with open(job.quality, encoding="utf-8") as f:
+            self.assertIn("summary", json.load(f))
+
+    def test_missing_pdf_does_not_raise(self):
+        import server
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        job = self._job(os.path.join(d, "nope.pdf"))
+        self.assertEqual(server._quality_check(job), {})
+        self.assertTrue(any("体检失败" in x for x in job.logs))
 
 
 if __name__ == "__main__":
