@@ -543,7 +543,9 @@
         <button class="btn ghost sm" id="edMore">下载 ▾</button>
         <div class="pop" id="edPop"></div>
       </div>
-      <button class="btn ghost sm" id="edReset" hidden>撤销修订</button>
+      <button class="btn ghost sm" id="edUndo" disabled title="没有可撤销的操作">撤销</button>
+      <button class="btn ghost sm" id="edRedo" disabled title="没有可重做的操作">重做</button>
+      <button class="btn ghost sm" id="edReset" hidden title="丢弃全部人工修订，恢复成 OCR 原稿">回机器稿</button>
       <button class="btn sm" id="edSave" disabled>保存修订</button>
     </div>
   </div>
@@ -636,9 +638,10 @@ const S = {
   blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
   ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
-  ovMode: "replace", ovUndo: null,
+  ovMode: "replace",
   issues: null,
   tblSel: null,
+  undo: [], redo: [],          // 整栏快照栈，见 edSnap/pushUndo
 };
 
 function toast(msg, bad) {
@@ -845,8 +848,9 @@ async function openJob(id) {
   setOvOn(false);          // 进任务一律从"识别框关"开始，要框选再勾
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
-  S.ovUndo = null;
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
+  S.undo = []; S.redo = [];  // 撤销栈按任务算，换任务不能带着上一份的
+  updateUndoBar();
   closeIssuePop();
   const ub = $("#ovUndo");
   if (ub) ub.hidden = true;
@@ -918,7 +922,8 @@ function renderEditor() {
   renderIssueChip(issues.length);
 
   $("#edReset").hidden = !j.has_edits;
-  $("#edReset").textContent = "撤销修订" + (j.edits_count ? "（" + j.edits_count + "）" : "");
+  // 叫「回机器稿」而不是「撤销修订」：紧挨着新的「撤销」按钮，两个都带"撤销"会让人不敢按
+  $("#edReset").textContent = "回机器稿" + (j.edits_count ? "（" + j.edits_count + "）" : "");
   renderPop();
   const keepTop = $("#leftScroll").scrollTop || 0;   // 保存后重建左栏，别把人的阅读位置弹回顶部
   renderPages();
@@ -1504,11 +1509,12 @@ function pageFields(page) {
 }
 
 /* 清空本页重填：段落结构不变（段数不增不减），只把内容换掉。
-   清空前存快照，工具条上给「撤销清空」——清空是破坏性动作，不能只靠 toast 道歉。 */
+   清空前拍整栏快照进撤销栈，工具条上还给一个「撤销清空」——清空是破坏性
+   动作，不能只靠 toast 道歉。 */
 function wipePageAndFill(page, texts) {
   const fields = pageFields(page);
   if (!fields.length) return { fields: 0, texts: texts.length };
-  S.ovUndo = { page, snap: fields.map((t) => [t, t.value]) };
+  const before = edSnap();
   fields.forEach((t) => { t.value = ""; });
   texts.forEach((s, i) => { if (i < fields.length) fields[i].value = s; });
   // 框比段落多（一页里圈了十几行，段只有几个）：多出来的并到最后一段，
@@ -1519,21 +1525,16 @@ function wipePageAndFill(page, texts) {
     last.value = last.value ? last.value + "\n" + rest : rest;
   }
   fields.forEach(autoGrow);
+  pushUndo(before, "清空第 " + page + " 页并重填", "wipe");
   markDirtySoon();
-  const btn = $("#ovUndo");
-  if (btn) { btn.hidden = false; btn.textContent = "撤销清空"; }
   return { fields: fields.length, texts: texts.length };
 }
 
 function undoWipe() {
-  const u = S.ovUndo;
-  if (!u) { toast("没有可撤销的清空", true); return; }
-  u.snap.forEach(([t, v]) => { if (t && t.isConnected) { t.value = v; autoGrow(t); } });
-  S.ovUndo = null;
-  const btn = $("#ovUndo");
-  if (btn) btn.hidden = true;
-  markDirtySoon();
-  toast("已恢复到清空前");
+  const top = S.undo[S.undo.length - 1];
+  if (!top) { toast("没有可撤销的操作", true); return; }
+  if (top.kind !== "wipe") { toast("最后一步不是清空，用工具条上的「撤销」", true); return; }
+  doUndo();
 }
 
 /* 定位不到段落的识别结果：补到该页最后一段末尾。
@@ -1636,11 +1637,13 @@ function writeToCursor(text) {
   const alive = el && el.isConnected && el.matches &&
     el.matches("#paper textarea.edp,#paper textarea.edc");
   if (!alive) { toast("先在右栏点一下要写进去的那一段，光标放好再点这里", true); return; }
+  const before = edSnap();
   const s = el.selectionStart != null ? el.selectionStart : el.value.length;
   const e = el.selectionEnd != null ? el.selectionEnd : s;
   el.value = el.value.slice(0, s) + text + el.value.slice(e);
   el.selectionStart = el.selectionEnd = s + text.length;
   autoGrow(el);
+  pushUndo(before, "写入面板里的识别结果", "write");
   markDirtySoon();
   el.focus();
   if (el.dataset.i != null) flashBlock(+el.dataset.i);
@@ -1714,6 +1717,7 @@ async function ovReocr() {
     }
 
     let hit = 0, appended = 0, droppedAppended = 0, multi = 0;
+    const before = edSnap();
     const missed = [], touched = [];
     seq.forEach((idx) => {
       const key = keys[idx];
@@ -1770,6 +1774,7 @@ async function ovReocr() {
       touched.push(target.i);
     });
     if (hit || appended) {
+      pushUndo(before, "重识别写回 " + (hit + appended) + " 处", "ocr");
       markDirtySoon();
       if (touched.length) { scrollToBlock(touched[0]); touched.forEach(flashBlock); }
     }
@@ -1808,8 +1813,10 @@ async function loadEditable() {
     S.blocks = r.blocks || [];
     S.byI = {};
     S.blocks.forEach((b) => { S.byI[b.i] = b; });
+    S.undo = []; S.redo = [];           // 重载过就等于换了底稿，旧快照不能再回滚
     if (r.pages) { S.pages = r.pages; $("#pgAll").textContent = Math.max(1, r.pages); }
     paintPaper();
+    updateUndoBar();
     updateDirty();
     if (S.ovOn) drawOverlay(S.page);
   } catch (e) {
@@ -1937,32 +1944,144 @@ function tblMark(i, r, c) {
   if (pos) pos.textContent = "R" + (r + 1) + "C" + (c + 1) + " · " + tblDimText(tblGrid(i));
 }
 
+/* ── 撤销栈 ──────────────────────────────────────────────────────────
+   编辑台里有两类"按错了就回不去"的动作：
+   1) 改字——浏览器自带的 Ctrl+Z 只管当前那个输入框，够用；
+   2) 结构化动作——插行删列、重识别写回、清空本页重填，一按就把旧内容
+      盖掉了，原生撤销压根不知道发生过这事。
+   所以这里另记一份**整栏快照**：任何会动右栏的动作，动手前拍一张，撤销
+   就是把整栏还原成那张照片。只做整栏快照、不抢逐字撤销——逐字是浏览器的
+   活，抢过来会把输入法、光标、选区一起搞坏。 */
+function edSnap() {
+  const vals = {}, grids = {};
+  $$("#paper textarea.edp").forEach((t) => { vals[t.dataset.i] = t.value; });
+  (S.blocks || []).forEach((b) => {
+    if (b.kind !== "table") return;
+    const g = tblGrid(b.i);
+    if (g.length) grids[b.i] = g;
+  });
+  return { vals: vals, grids: grids };
+}
+
+/* 动手前拍的照片，动完了和"现在"比一遍：真变了才进栈。
+   不比这一下，一次没改动任何字的操作也会压栈，撤销按一下像没反应。 */
+function pushUndo(before, label, kind) {
+  if (!before || !S.cur) return false;
+  if (JSON.stringify(before) === JSON.stringify(edSnap())) return false;
+  S.undo.push({ label: label, kind: kind || "edit", snap: before });
+  if (S.undo.length > 80) S.undo.shift();
+  S.redo.length = 0;
+  updateUndoBar();
+  return true;
+}
+
+function edRestore(snap) {
+  if (!snap) return;
+  $$("#paper textarea.edp").forEach((t) => {
+    const v = snap.vals[t.dataset.i];
+    if (v != null && t.value !== v) { t.value = v; autoGrow(t); }
+  });
+  Object.keys(snap.grids || {}).forEach((k) => tblRedraw(+k, snap.grids[k]));
+  S.tblSel = null;      // 行列数可能变了，原来选中的那一格未必还在
+  markDirtySoon();
+}
+
+/* 整张表按给定网格重画（撤销要把行数列数一起还原，只改字不够） */
+function tblRedraw(i, grid) {
+  const blk = document.querySelector('#paper .blk[data-i="' + i + '"]');
+  if (!blk || !grid) return;
+  blk.innerHTML = tblHtml(S.byI[i] || { i: i }, grid);
+  bindEditable(blk);
+}
+
+function updateUndoBar() {
+  const u = $("#edUndo"), r = $("#edRedo");
+  const top = S.undo[S.undo.length - 1];
+  if (u) {
+    u.disabled = !top;
+    u.textContent = top ? "撤销 " + S.undo.length : "撤销";
+    u.title = top ? "撤销上一步：" + top.label + "（Ctrl+Z）" : "没有可撤销的操作";
+  }
+  if (r) {
+    const rt = S.redo[S.redo.length - 1];
+    r.disabled = !rt;
+    r.title = rt ? "重做：" + rt.label + "（Ctrl+Shift+Z）" : "没有可重做的操作";
+  }
+  // 「撤销清空」只在栈顶就是清空时亮，否则按下去撤掉的是别的动作
+  const ov = $("#ovUndo");
+  if (ov) ov.hidden = !(top && top.kind === "wipe");
+}
+
+function doUndo() {
+  if (!S.undo.length) { toast("没有可撤销的操作", true); return false; }
+  const it = S.undo.pop();
+  S.redo.push({ label: it.label, kind: it.kind, snap: edSnap() });
+  edRestore(it.snap);
+  updateUndoBar();
+  toast("已撤销：" + it.label);
+  return true;
+}
+
+function doRedo() {
+  if (!S.redo.length) { toast("没有可重做的操作", true); return false; }
+  const it = S.redo.pop();
+  S.undo.push({ label: it.label, kind: it.kind, snap: edSnap() });
+  edRestore(it.snap);
+  updateUndoBar();
+  toast("已重做：" + it.label);
+  return true;
+}
+
+/* 焦点所在的框里还有"没进快照"的改动 = 人正在这儿打字。
+   这种情况 Ctrl+Z 让给浏览器（逐字撤），不然打错一个字要整栏回滚。 */
+function caretFieldDirty() {
+  const t = document.activeElement;
+  const top = S.undo[S.undo.length - 1];
+  if (!t || !t.dataset || !top || !top.snap) return false;
+  if (t.classList.contains("edp")) {
+    const v = top.snap.vals[t.dataset.i];
+    return v != null && t.value !== v;
+  }
+  if (t.classList.contains("edc")) {
+    const p = (t.dataset.k || "").split(":").map(Number);
+    const g = top.snap.grids[p[0]];
+    const c = g && g[p[1]] ? (g[p[1]][p[2]] || "") : null;
+    return c != null && c !== t.value;
+  }
+  return false;
+}
+
 /* 表格增删行列：只改这张表的网格，保持其余块不动，改完照样"保存修订"重印 */
 function tblOp(op) {
   const s = S.tblSel;
   if (!s) return toast("先在要动的那一格里点一下，再按按钮", true);
   const grid = tblGrid(s.i);
   if (!grid.length) return;
+  const before = edSnap();
   const [nrow, ncol] = tblShape(grid);
   let r = Math.min(s.r, nrow - 1);
   let c = Math.min(s.c, ncol - 1);
-  let msg = "";
+  let msg = "", lab = "";
   if (op === "row+") {
     grid.splice(r + 1, 0, new Array(ncol).fill(""));
     msg = "已在第 " + (r + 1) + " 行下方插入一行";
+    lab = "插入一行";
   } else if (op === "col+") {
     grid.forEach((row) => { while (row.length < ncol) row.push(""); row.splice(c + 1, 0, ""); });
     msg = "已在第 " + (c + 1) + " 列右侧插入一列";
+    lab = "插入一列";
   } else if (op === "row-") {
     if (nrow <= 1) return toast("只剩一行了，再删整张表就没了", true);
     grid.splice(r, 1);
     r = Math.min(r, grid.length - 1);
     msg = "已删除第 " + (s.r + 1) + " 行";
+    lab = "删除一行";
   } else if (op === "col-") {
     if (ncol <= 1) return toast("只剩一列了，再删整张表就没了", true);
     grid.forEach((row) => row.splice(c, 1));
     c = Math.min(c, ncol - 2);
     msg = "已删除第 " + (s.c + 1) + " 列";
+    lab = "删除一列";
   } else {
     return;
   }
@@ -1976,6 +2095,7 @@ function tblOp(op) {
     const t = blk.querySelector('textarea.edc[data-k="' + s.i + ":" + r + ":" + c + '"]');
     if (t) t.focus();
   }
+  pushUndo(before, lab, "table");
   markDirtySoon();
   toast(msg + "，记得保存修订");
 }
@@ -2406,6 +2526,8 @@ $("#pgList").addEventListener("dblclick", (e) => {
 $("#ovGo").onclick = ovReocr;
 $("#ovMode").onchange = (e) => setOvMode(e.target.value);
 $("#ovUndo").onclick = undoWipe;
+$("#edUndo").onclick = () => doUndo();
+$("#edRedo").onclick = () => doRedo();
 $("#ovAll").onclick = () => {
   const d = S.ovData[S.page];
   if (!d) return;
@@ -2457,13 +2579,23 @@ $("#paper").addEventListener("click", (e) => {
   const b = e.target.closest ? e.target.closest("[data-op]") : null;
   if (b) { e.preventDefault(); tblOp(b.dataset.op); }
 });
-// Ctrl/⌘+S 保存修订；\ 切换只看结果
+// Ctrl/⌘+S 保存修订；Ctrl/⌘+Z 撤销整栏动作；\ 切换只看结果
 document.addEventListener("keydown", (e) => {
   if ($("#editorView").hidden) return;
   const inField = /^(INPUT|TEXTAREA)$/.test((e.target.tagName || "")) || e.target.isContentEditable;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     if (!$("#edSave").disabled) saveEdits();
+    return;
+  }
+  /* Ctrl+Z：正在某个框里打字时让给浏览器（逐字撤），其余情况走整栏撤销。
+     没有这一步，插了一行/重识别盖掉一段之后，Ctrl+Z 在框里等于什么也没发生。 */
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    const redo = e.shiftKey;
+    if (!redo && (caretFieldDirty() || (inField && !S.undo.length))) return;
+    if (redo && !S.redo.length) return;
+    e.preventDefault();
+    if (redo) doRedo(); else doUndo();
     return;
   }
   if (e.key === "\\" && !inField) { e.preventDefault(); toggleSolo(); }

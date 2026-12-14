@@ -742,11 +742,13 @@ class TestOcrRegion(unittest.TestCase):
         # 选择要记住（下次打开还是这个模式）
         self.assertIn('localStorage.setItem("wc.ovMode"', html)
         self.assertIn("function loadOvMode", html)
-        # 清空前存快照 + 撤销入口
+        # 清空前拍整栏快照进统一撤销栈，工具条上有一键撤销清空
         self.assertIn("function wipePageAndFill", html)
-        self.assertIn("S.ovUndo = { page, snap:", html)
         self.assertIn("function undoWipe", html)
         self.assertIn('id="ovUndo"', html)
+        wipe = html.split("function wipePageAndFill", 1)[1].split("function undoWipe", 1)[0]
+        self.assertLess(wipe.index("const before = edSnap()"), wipe.index('t.value = ""'))
+        self.assertIn("pushUndo(before", wipe)
         # 只清本页，不碰别的页
         self.assertIn("function pageFields", html)
         self.assertIn("+b.dataset.page === page", html)
@@ -1168,6 +1170,85 @@ class TestTableStructure(unittest.TestCase):
         self.assertIn("tblDiffCount(grid, b.rows || [])", html)
         # 满一行/一列时不能删成没有表
         self.assertIn("再删整张表就没了", html)
+
+
+class TestUndoStack(unittest.TestCase):
+    """整栏撤销栈：结构化动作（插行删列、重识别写回、清空重填）必须能退回去。
+
+    用户报过"改错一段撤不回来"：textarea 原生的 Ctrl+Z 只管当前那个输入框，
+    对"点了＋列"、对"重识别把这一段盖掉了"完全无感。这里固定住三件事——
+    快照要覆盖整栏（含表格网格）、动手前拍而不是动完拍、打字时不能抢原生撤销。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            cls.html = f.read()
+
+    def _fn(self, name, end):
+        """抠出某个函数的源码，用来断言"顺序"这种全文搜不出来的事。"""
+        body = self.html.split("function " + name, 1)[1]
+        return body.split("function " + end, 1)[0]
+
+    def test_snapshot_covers_paragraphs_and_tables(self):
+        src = self._fn("edSnap()", "pushUndo")
+        self.assertIn('textarea.edp', src)
+        self.assertIn("tblGrid(b.i)", src)
+        self.assertIn("grids[b.i] = g", src)
+        # 表格必须按整张网格记：只记字的话，撤销"插了一行"只会把字还原、行还在
+        self.assertIn("function tblRedraw", self.html)
+
+    def test_snapshot_taken_before_mutating(self):
+        # 表格：先拍再 splice
+        op = self._fn("tblOp(op)", "bindEditable")
+        self.assertLess(op.index("const before = edSnap()"), op.index("grid.splice("))
+        self.assertIn("pushUndo(before, lab, \"table\")", op)
+        # 清空重填：先拍再清
+        wipe = self._fn("wipePageAndFill(page, texts)", "undoWipe")
+        self.assertLess(wipe.index("const before = edSnap()"), wipe.index('t.value = ""'))
+        self.assertIn('pushUndo(before, "清空第 "', wipe)
+        # 重识别写回：先拍再往右栏写
+        reocr = self._fn("ovReocr()", "loadEditable")
+        self.assertLess(reocr.index("const before = edSnap()"), reocr.index("ta.value = out"))
+        self.assertIn('pushUndo(before, "重识别写回', reocr)
+        # 面板里「写入右栏光标处」也算改动
+        self.assertIn('pushUndo(before, "写入面板里的识别结果"', self.html)
+
+    def test_no_change_does_not_push(self):
+        """没改动也压栈的话，撤销按一下像没反应——必须比一遍快照再决定。"""
+        src = self._fn("pushUndo(before, label, kind)", "edRestore")
+        self.assertIn("JSON.stringify(before) === JSON.stringify(edSnap())", src)
+        self.assertIn("return false", src)
+
+    def test_ctrl_z_yields_to_native_typing_undo(self):
+        """正在输入框里打字时，Ctrl+Z 要留给浏览器逐字撤。"""
+        self.assertIn("function caretFieldDirty", self.html)
+        self.assertIn("caretFieldDirty() || (inField && !S.undo.length)", self.html)
+        self.assertIn('e.key.toLowerCase() === "z"', self.html)
+        # 有重做就得能按：Ctrl+Shift+Z
+        self.assertIn("if (redo) doRedo(); else doUndo();", self.html)
+        self.assertIn('id="edUndo"', self.html)
+        self.assertIn('id="edRedo"', self.html)
+
+    def test_undo_says_what_it_undid(self):
+        """撤销完必须说清撤掉的是哪一步，否则整栏回滚看着像"字自己变了"。"""
+        self.assertIn('toast("已撤销：" + it.label)', self.html)
+        self.assertIn('toast("已重做：" + it.label)', self.html)
+        self.assertIn('u.title = top ? "撤销上一步：" + top.label', self.html)
+
+    def test_stack_is_per_task(self):
+        """换任务/重载底稿必须清栈，否则撤销会把上一份任务的文字滚进来。"""
+        open_job = self.html.split("async function openJob", 1)[1].split("async function loadEditable", 1)[0]
+        self.assertIn("S.undo = []; S.redo = [];", open_job)
+        load = self.html.split("async function loadEditable", 1)[1].split("function edpEnterIndent", 1)[0]
+        self.assertIn("S.undo = []; S.redo = [];", load)
+
+    def test_wipe_undo_only_for_wipe(self):
+        """「撤销清空」只在栈顶就是清空时才亮，否则按下去撤的是别的动作。"""
+        self.assertIn('ov.hidden = !(top && top.kind === "wipe")', self.html)
+        src = self._fn("undoWipe()", "loadEditable")
+        self.assertIn('top.kind !== "wipe"', src)
+        self.assertIn("doUndo()", src)
 
 
 if __name__ == "__main__":
