@@ -581,6 +581,8 @@ class Job:
         self.doubts = os.path.join(self.dir, "存疑清单.md")
         # 扫描质量体检：转换时顺手量一遍，之后随时读盘（不重算），见 page_quality.py
         self.quality = os.path.join(self.dir, "page_quality.json")
+        # 能力边界：图里的字/竖排/算式这几类现在认不了，见 page_limits.py
+        self.limits = os.path.join(self.dir, "page_limits.json")
         self.cond = threading.Condition()
         self.events: list[dict] = []
         self.logs: list[str] = []
@@ -791,6 +793,43 @@ def _quality_summary(path: str) -> dict:
         return {}
 
 
+def _limits_check(job) -> dict:
+    """能力边界检查并落盘。和体检一样是"锦上添花"，失败只记日志、不挡交付。
+
+    和体检分开跑：体检量原件（糊不糊），这里量"这套流程认不认得了"。
+    合成一句话去提示"第 3 页那块图里的字没进来"——页质再好也补不上。
+    """
+    try:
+        import page_limits
+    except Exception as e:
+        job.log(f"WARN: 能力边界模块不可用（{e}），跳过")
+        return {}
+    try:
+        paras = page_limits.load_paragraphs(job.dir)
+        res = page_limits.analyze(job.pdf_path, paragraphs=paras)
+    except Exception as e:
+        job.log(f"WARN: 能力边界检查失败（{e}），跳过")
+        return {}
+    if not res:
+        # 空结果不能当"查过没问题"写盘——那是给一张空白通行证
+        job.log("WARN: 能力边界没能检查（原 PDF 可能已移走），跳过")
+        return {}
+    try:
+        with open(job.limits, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        job.log(f"WARN: 能力边界结果写盘失败（{e}）")
+    return res
+
+
+def _limits_summary(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("summary") or {}
+    except Exception:
+        return {}
+
+
 # --------------------------------------------------------------------------- #
 # 版式记忆：同批材料共用一套判定
 # --------------------------------------------------------------------------- #
@@ -947,7 +986,7 @@ def run_job(job: Job):
         cdir = os.path.join(RESULT_CACHE, ck)
         cache_files = ("out.docx", "out.md", "base.json", "自检报告.md", "out.xlsx",
                        "blocks.json", "audit_summary.json", "存疑清单.md", "verify_summary.json",
-                       "page_quality.json")
+                       "page_quality.json", "page_limits.json")
         # 核心件：交付件 + 底稿。md 任务的 docx 是自检载体，也必须齐。
         core = ("out.md", "out.docx", "base.json") if fmt == "md" else ("out.docx", "base.json")
         hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n)) for n in core)
@@ -960,6 +999,7 @@ def run_job(job: Job):
                     shutil.copy2(src, os.path.join(job.dir, n))
             job.summary["cache"] = {"hit": True, "key": ck[:16]}
             job.summary["quality"] = _quality_summary(job.quality) if os.path.isfile(job.quality) else {}
+            job.summary["limits"] = _limits_summary(job.limits) if os.path.isfile(job.limits) else {}
             job.set_stage("完成（缓存命中）", 100.0)
             job.progress = 100.0
             job.status = "done"
@@ -1016,6 +1056,18 @@ def run_job(job: Job):
             job.summary["quality"] = q.get("summary") or {}
             job.emit("quality", data=job.summary["quality"])
             job.log("体检：" + (q["summary"].get("advice") or ""))
+
+        # ---- 1.6 能力边界：这块认不认得了 ----------------------------- #
+        # 紧跟着体检放，因为两者一读原件一读"原件+已识别文本"：体检说"这页糊"，
+        # 这里补一句"就算糊修好了，那块图里的字也进不来"。页质正常但这里有内容时，
+        # 界面要能单独说出来——不然"体检正常"会被当成"内容齐了"。
+        job.set_stage("能力边界", 70)
+        lim = _limits_check(job)
+        if lim:
+            job.summary["limits"] = lim.get("summary") or {}
+            job.emit("limits", data=job.summary["limits"])
+            if (job.summary["limits"] or {}).get("total"):
+                job.log("能力边界：" + (job.summary["limits"].get("advice") or ""))
 
         # ---- 2. 交付前自检 ------------------------------------------- #
         sum_audit = os.path.join(job.dir, "audit_summary.json")
@@ -1224,6 +1276,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/quality$", path)
             if m:
                 return self._quality(JOBS.get(m.group(1)), qs)
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/limits$", path)
+            if m:
+                return self._limits(JOBS.get(m.group(1)), qs)
             return self._err("未找到", 404)
         except BrokenPipeError:
             return
@@ -1616,6 +1671,33 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         if not data:
             return self._err("体检没能完成（原 PDF 可能已移走）", 409)
+        return self._json({"ok": True, **data})
+
+    def _limits(self, job, qs):
+        """这块认不认得了：读已有结论，refresh=1 才重算。
+
+        重算要渲染，几十页要几秒；点开看一眼的人等不起，所以默认只读盘。
+        """
+        if not job:
+            return self._err("任务不存在", 404)
+        refresh = (qs.get("refresh") or ["0"])[0] not in ("", "0", "false", "no")
+        data = None
+        if not refresh and os.path.isfile(job.limits):
+            try:
+                with open(job.limits, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = None
+        if data is None:
+            data = _limits_check(job)
+            job.summary["limits"] = (data or {}).get("summary") or {}
+            if data:
+                try:
+                    job.save()
+                except Exception:
+                    pass
+        if not data:
+            return self._err("能力边界没能检查（原 PDF 可能已移走）", 409)
         return self._json({"ok": True, **data})
 
     def _layout(self, job, page):
@@ -2136,6 +2218,11 @@ def _load_existing():
                                                "source": lrec.get("applied")}
                     except Exception:
                         pass
+            # 老任务同理：体检/能力边界的结论在各自文件里，列表上要显示就得补进内存
+            if not j.summary.get("quality") and os.path.isfile(j.quality):
+                j.summary["quality"] = _quality_summary(j.quality)
+            if not j.summary.get("limits") and os.path.isfile(j.limits):
+                j.summary["limits"] = _limits_summary(j.limits)
             JOBS[name] = j
         except Exception:
             continue

@@ -27,6 +27,7 @@ import md_out
 import layout_profile
 import numcheck
 import page_quality
+import page_limits
 import para_rules
 import pdf_to_word as P
 
@@ -2026,6 +2027,211 @@ class TestQualityApi(unittest.TestCase):
         job = self._job(os.path.join(d, "nope.pdf"))
         self.assertEqual(server._quality_check(job), {})
         self.assertTrue(any("体检失败" in x for x in job.logs))
+
+
+# --------------------------------------------------------------------------- #
+# 能力边界：认不了的要明说
+# --------------------------------------------------------------------------- #
+_LW, _LH = 1240, 1754          # A4 @150dpi
+
+
+def _blank():
+    return np.full((_LH, _LW), 250, dtype=np.uint8)
+
+
+def _horiz_text():
+    """横排：字宽≈格宽、行距大（真实公文汉字的排布）。
+    字距按 3px 画会让列方向凭空多出大片空白，横排页反而被判成竖排——
+    第一版就栽在这里，所以这组样本必须按真实字距造。"""
+    img = _blank()
+    for i in range(30):
+        y = 120 + i * 42
+        if y + 26 >= _LH - 100:
+            break
+        x = 110 + (0 if i % 4 else 54)
+        while x + 24 < _LW - 110:
+            img[y:y + 26, x:x + 24] = 25
+            x += 27
+    return img
+
+
+def _vert_text():
+    """竖排：列距≈行距，字在列内紧排（古籍/竖排公文）。"""
+    img = _blank()
+    for j in range(24):
+        x = _LW - 120 - j * 44
+        if x - 24 <= 100:
+            break
+        y = 120
+        while y + 26 < _LH - 110:
+            img[y:y + 26, x - 24:x] = 25
+            y += 28
+    return img
+
+
+def _table_page():
+    img = _blank()
+    x0, x1, y0, y1 = 110, _LW - 110, 200, 900
+    for y in range(y0, y1 + 1, 46):
+        img[y:y + 2, x0:x1] = 40
+    for x in range(x0, x1 + 1, 150):
+        img[y0:y1, x:x + 2] = 40
+    for ri, y in enumerate(range(y0, y1, 46)):
+        for xi in range(x0, x1, 150):
+            img[y + 12:y + 34, xi + 12:xi + 128] = 30
+    return img
+
+
+def _scan_pdf(path, gray, dpi=150):
+    import cv2
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page(width=_LW * 72.0 / dpi, height=_LH * 72.0 / dpi)
+    ok, buf = cv2.imencode(".png", cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR))
+    assert ok
+    page.insert_image(page.rect, stream=buf.tobytes())
+    doc.save(path)
+    doc.close()
+    return path
+
+
+class TestPageLimits(unittest.TestCase):
+    """认不了 vs 糊了：这是两件事。
+
+    误报的代价是提示没人信，漏报的代价是稿子看着干净却缺了一整块。
+    所以每条判据都要有正反对照：横排不能被说成竖排，表格页不能被说成竖排，
+    图上压着字、整页扫描也不能被说成"图里的字没进来"。
+    """
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def _vertical_kinds(self, gray):
+        p = _scan_pdf(os.path.join(self.d, "s.pdf"), gray)
+        r = page_limits.analyze(p)
+        return [k for row in r["pages"] for k in row["kinds"]]
+
+    def test_horizontal_scan_not_called_vertical(self):
+        self.assertNotIn("vertical", self._vertical_kinds(_horiz_text()))
+
+    def test_vertical_scan_detected(self):
+        """竖排页的行/列空隙结构和横排正好相反，这是唯一可靠的图像判据。"""
+        self.assertIn("vertical", self._vertical_kinds(_vert_text()))
+
+    def test_table_page_not_called_vertical(self):
+        """表格页的列间空白不说明竖排：有长横线就当表格页排除掉。"""
+        self.assertNotIn("vertical", self._vertical_kinds(_table_page()))
+
+    def _vector_pdf(self, over_text, ratio=0.30, full_page=False):
+        import cv2
+        import fitz
+        p = os.path.join(self.d, "v_%d_%.2f.pdf" % (over_text, ratio))
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        for i in range(10):
+            page.insert_text((80, 90 + i * 22), "Vector body line %02d" % i,
+                             fontname="helv", fontsize=11)
+        feats = np.full((700, 900), 245, dtype=np.uint8)
+        for i in range(12):
+            feats[40 + i * 44:66 + i * 44, 40:860:27] = 30
+        ok, buf = cv2.imencode(".png", cv2.cvtColor(feats, cv2.COLOR_GRAY2BGR))
+        rect = page.rect if full_page else fitz.Rect(
+            80, 400, 80 + (ratio * page.rect.width * page.rect.height) ** 0.5, 700)
+        page.insert_image(rect, stream=buf.tobytes())
+        if over_text:
+            page.insert_text((rect.x0 + 12, rect.y0 + 34), "caption inside image area",
+                             fontname="helv", fontsize=11)
+        doc.save(p)
+        doc.close()
+        return p
+
+    def test_image_without_text_layer_flagged(self):
+        """矢量页上那块 30% 的图，文本层没字 → 转换后这块是空的，必须说。"""
+        kinds = [k for row in page_limits.analyze(self._vector_pdf(False))["pages"]
+                 for k in row["kinds"]]
+        self.assertIn("imgtext", kinds)
+
+    def test_image_with_caption_not_flagged(self):
+        """图上本来就有字（说明文字压在区域内）就不算漏——不然每张插图都会报。"""
+        kinds = [k for row in page_limits.analyze(self._vector_pdf(True))["pages"]
+                 for k in row["kinds"]]
+        self.assertNotIn("imgtext", kinds)
+
+    def test_full_page_scan_not_called_image_text(self):
+        """整页一张图是扫描件，本来就是本流程要 OCR 的对象，不是"漏了一块"。"""
+        kinds = [k for row in page_limits.analyze(self._vector_pdf(False, full_page=True))["pages"]
+                 for k in row["kinds"]]
+        self.assertNotIn("imgtext", kinds)
+
+    def test_formula_line_judged(self):
+        for s in ("150÷3=50", "P=UI=220×0.5=110W", "x²-3x+2=0", "1/2+1/3"):
+            self.assertTrue(page_limits.looks_like_formula(s), s)
+        # 尺寸、日期、区间都带符号，但都不是算式——报了就是拿无关提醒换掉可信度
+        for s in ("规格：120×80×60mm", "（一）120×80×60mm", "2026-12-15",
+                  "5%-10%", "±0.5mm", "合计：¥1,234.50 元", "正文很好"):
+            self.assertFalse(page_limits.looks_like_formula(s), s)
+
+    def test_formula_rows_from_paragraphs(self):
+        """算式行来自已识别文本：表格行拼起来看，落在那页就报那页。"""
+        paras = [{"page": 2, "text": "正文一段"}, {"page": 2, "text": "S=πr²=3.14×4=12.56"},
+                 {"page": 3, "text": "规格：120×80×60mm"}]
+        p = os.path.join(self.d, "f.pdf")
+        import fitz
+        doc = fitz.open()
+        doc.insert_pdf(fitz.open(_scan_pdf(os.path.join(self.d, "f1.pdf"), _horiz_text())))
+        doc.insert_pdf(fitz.open(_scan_pdf(os.path.join(self.d, "f2.pdf"), _horiz_text())))
+        doc.save(p)
+        doc.close()
+        r = page_limits.analyze(p, paragraphs=paras)
+        row = [x for x in r["pages"] if x["page"] == 2]
+        self.assertTrue(row and "formula" in row[0]["kinds"])
+        self.assertNotIn(3, [x["page"] for x in r["pages"]])
+
+    def test_summary_says_pages_and_kinds(self):
+        r = page_limits.summarize([{"page": 3, "kinds": ["vertical"]},
+                                   {"page": 7, "kinds": ["imgtext"]}])
+        self.assertEqual(r["total"], 2)
+        self.assertIn("3、7", r["advice"])
+        self.assertIn("竖排", r["advice"])
+        self.assertEqual(page_limits.summarize([])["total"], 0)
+
+    def test_missing_pdf_does_not_raise(self):
+        """打不开原 PDF 返回空，而不是"没发现问题"——后者等于发空白通行证。"""
+        r = page_limits.analyze(os.path.join(self.d, "nope.pdf"))
+        self.assertEqual(r, {})
+
+    def test_server_writes_and_reads_back(self):
+        """落盘 + 读回；原 PDF 没了必须返回 {}，不能把"查不了"当"没问题"。"""
+        import server
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = _scan_pdf(os.path.join(d, "v.pdf"), _vert_text())
+        # 用替身而不是真 Job：真 Job 会在 work/ 下建目录，测试不许留垃圾
+        job = type("J", (), {
+            "pdf_path": p, "dir": d,
+            "limits": os.path.join(d, "page_limits.json"),
+            "logs": [], "log": lambda self, m: self.logs.append(m),
+        })()
+        res = server._limits_check(job)
+        self.assertEqual(len(res["pages"]), 1)
+        self.assertTrue(os.path.isfile(job.limits))
+        self.assertEqual(server._limits_summary(job.limits)["total"], 1)
+        os.remove(p)
+        self.assertEqual(server._limits_check(job), {})
+        self.assertTrue(any("没能检查" in x for x in job.logs))
+
+    def test_frontend_shows_badge_independent_of_quality(self):
+        """页质全绿而这里有内容，才是最该看的情形：徽章不能挂在体检结果下面。"""
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="capBadge"', html)
+        self.assertIn("loadLimits()", html)
+        self.assertIn("function renderCapBadge", html)
+        # 换任务要清：不能拿上一份的"管不了"说这一份
+        self.assertIn("S.limits = null;", html)
+        # 文案必须点明"重扫没用"，否则人会去重扫一遍再来问为什么没变
+        self.assertIn("重扫也没用", html)
 
 
 if __name__ == "__main__":

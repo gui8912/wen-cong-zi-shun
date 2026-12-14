@@ -241,6 +241,15 @@
   #qBadge.bad{color:#ffb3b3;background:#2a1618;border-color:#5a2b31}
   #qBadge.bad:hover{background:#341a1d;border-color:#743a41}
   #qBadge[hidden]{display:none}
+  /* 能力边界：图里的字 / 竖排 / 算式。用紫灰另开一档，别跟页质的橙红抢眼——
+     这两件事的处置完全不同：糊了重扫，认不了要换办法（要电子版、人工补、别送审）。 */
+  #capBadge{color:#c9b6ff;background:#1d1a2b;border-color:#3d3560}
+  #capBadge:hover{background:#262038;border-color:#524776}
+  #capBadge[hidden]{display:none}
+  .pop.cap-pop{width:470px}
+  .cap-pop .adv b{color:#c9b6ff}
+  .cap-pop .qr .lv{color:#c9b6ff;background:#1d1a2b;border:1px solid #3d3560}
+  .cap-pop .qr .hint:before{content:"→ ";color:#c9b6ff}
   .pop.qual-pop{
     position:fixed;top:0;left:0;right:auto;width:520px;
     max-width:calc(100vw - 24px);max-height:min(64vh,560px);overflow:auto;padding:0;
@@ -728,6 +737,10 @@
           <button class="ed-chip" id="qBadge" hidden title="这页扫描质量行不行">—</button>
           <div class="pop qual-pop" id="qPop"></div>
         </div>
+        <div class="popwrap">
+          <button class="ed-chip" id="capBadge" hidden title="这块现在的识别管不了">—</button>
+          <div class="pop qual-pop cap-pop" id="capPop"></div>
+        </div>
         <div class="grow"></div>
         <select id="zoomSel" title="缩放">
           <option value="fit" selected>适应宽度</option>
@@ -814,6 +827,7 @@ const S = {
   issues: null,
   foldOpen: {},                 // 哪几档糊页已展开（只记界面上看没看，不写盘）
   quality: null,                // 扫描质量体检（转换时算好，按需拉）
+  limits: null,                 // 能力边界：图里的字/竖排/算式（同上）
   layoutFrom: null,             // 同批沿用的来源 {id, score}
   tblSel: null,
   undo: [], redo: [],          // 整栏快照栈，见 edSnap/pushUndo
@@ -1077,6 +1091,8 @@ async function openJob(id) {
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
   S.foldOpen = {};          // 折叠状态也跟着任务走：新任务的糊页一律先收着
   S.quality = null;         // 页质体检同理，不能拿着上一份的结论说这一份
+  S.limits = null;          // 能力边界也跟着任务走，别把上一份的"管不了"挂到新任务上
+  closeCapPop();
   hideAckBar();             // 「核过」条跟着任务走，绝不能标到上一个任务上
   S.undo = []; S.redo = [];  // 撤销栈按任务算，换任务不能带着上一份的
   updateUndoBar();
@@ -1265,6 +1281,91 @@ async function loadIssues() {
 }
 
 function closeIssuePop() { const p = $("#issuePop"); if (p) p.classList.remove("on"); }
+
+/* ---------------- 能力边界 ---------------- */
+/* 页质答"原件行不行"，这里答"我认不认得"。图里的字、竖排、算式，重扫救不了，
+   而且它们最危险的情形是：页质一片绿、疑点清单也干净，稿子看着很好，
+   其实某块图里的附表整块没进来。所以这条要能自己跳出来。 */
+async function loadLimits() {
+  const j = S.cur;
+  S.limits = null;
+  if (j && j.id && j.status !== "running" && j.status !== "queued") {
+    try { S.limits = await api("/api/jobs/" + j.id + "/limits"); }
+    catch (e) { S.limits = null; }   // 老任务没有这份文件，或者原 PDF 已移走
+  }
+  renderCapBadge();
+}
+
+const CAP_NAME = { imgtext: "图里的字", vertical: "竖排", formula: "算式" };
+const CAP_ADV = {
+  imgtext: "要电子版原文，或人工把这一块敲进去",
+  vertical: "竖排行文按横排认会串成一团，这类页别用这份稿子送审",
+  formula: "分式、上下标会被压成一行，逐条对着原件核",
+};
+
+function renderCapBadge() {
+  const chip = $("#capBadge");
+  if (!chip) return;
+  const rows = (S.limits && S.limits.pages) || [];
+  if (!rows.length) { chip.hidden = true; closeCapPop(); return; }
+  const cnt = {};
+  rows.forEach((r) => (r.kinds || []).forEach((k) => { cnt[k] = (cnt[k] || 0) + 1; }));
+  chip.hidden = false;
+  chip.textContent = rows.length + " 页管不了";
+  const bits = ["vertical", "imgtext", "formula"].filter((k) => cnt[k])
+    .map((k) => CAP_NAME[k] + " " + cnt[k] + " 页");
+  chip.title = "第 " + rows.map((r) => r.page).join("、") + " 页有现在认不了的内容（"
+    + bits.join("，") + "）\n"
+    + "这类重扫也没用，且说明这几处没进正文——页质正常不等于内容齐了\n"
+    + "点开看每页是什么、该怎么补";
+}
+
+function closeCapPop() { const p = $("#capPop"); if (p) p.classList.remove("on"); }
+
+function toggleCapPop() {
+  const pop = $("#capPop");
+  if (!pop) return;
+  if (pop.classList.contains("on")) { closeCapPop(); return; }
+  renderCapPop();
+  pop.classList.add("on");
+  placePopEl(pop, $("#capBadge"));
+}
+
+function renderCapPop() {
+  const pop = $("#capPop");
+  const d = S.limits;
+  if (!d || !(d.pages || []).length) {
+    pop.innerHTML = '<div class="empty">没发现这套流程认不了的内容。</div>';
+    return;
+  }
+  const rows = d.pages || [];
+  let h = '<div class="qh"><b>能力边界</b>'
+    + "<span>" + rows.length + " 页要留意</span>"
+    + '<span class="grow"></span>'
+    + '<button class="lnk" data-act="close">收起</button></div>'
+    + '<div class="adv">' + esc((d.summary && d.summary.advice) || "")
+    + "。这是现在的识别管不了，不是原件不行——重扫不会变好。</div>";
+  rows.forEach((r) => {
+    const kinds = r.kinds || [];
+    h += '<button class="qr" data-p="' + r.page + '"><div class="rh">'
+      + kinds.map((k) => '<span class="lv">' + (CAP_NAME[k] || k) + "</span>").join("")
+      + "<b>第 " + r.page + " 页</b></div>"
+      + '<div class="why">' + esc((r.notes || []).join("；")) + "</div>"
+      + '<div class="hint">'
+      + esc(kinds.map((k) => CAP_ADV[k] || "").filter(Boolean).join("；")) + "</div></button>";
+  });
+  pop.innerHTML = h;
+  pop.querySelectorAll(".qr").forEach((b) => {
+    b.onclick = () => {
+      const p = +b.dataset.p;
+      closeCapPop();
+      markPage(p, true);
+      toast("已翻到第 " + p + " 页");
+    };
+  });
+  const c = pop.querySelector('[data-act="close"]');
+  if (c) c.onclick = closeCapPop;
+}
 
 /* ---------------- 扫描质量体检 ---------------- */
 /* 疑点清单答的是"哪几句可能认错"，这里答的是"这页本来就认不了"。
@@ -2453,6 +2554,7 @@ async function loadEditable() {
   }
   loadIssues();      // 底稿一到就把疑点清单备好，胶囊上的数字才作数
   loadQuality();     // 页质体检跟疑点一起到手：先知道这页能不能认，再谈哪句可疑
+  loadLimits();      // 再看"认不了"的那几处：页质绿、疑点空，也未必内容齐了
 }
 
 /* 回车 = 另起一段，顺手把首行缩进垫上。
@@ -3109,6 +3211,10 @@ $("#qBadge").onclick = (e) => {
   e.stopPropagation();
   toggleQualityPop();
 };
+$("#capBadge").onclick = (e) => {
+  e.stopPropagation();
+  toggleCapPop();
+};
 $("#ackOk").onclick = (e) => { e.stopPropagation(); ackCurrent(); };
 $("#ackNo").onclick = (e) => { e.stopPropagation(); hideAckBar(); };
 $("#edMore").onclick = (e) => {
@@ -3126,7 +3232,7 @@ document.addEventListener("click", (e) => {
   // 人得重新点开胶囊才能勾下一条。摘掉的节点不算"点在外面"。
   if (!e.target.isConnected) return;
   if (!e.target.closest(".popwrap")) {
-    $("#edPop").classList.remove("on"); closeIssuePop(); closeQualityPop();
+    $("#edPop").classList.remove("on"); closeIssuePop(); closeQualityPop(); closeCapPop();
   }
 });
 /* 识别框开/关只有这一个入口：进任务、勾选、清空都走它，
@@ -3265,6 +3371,9 @@ window.addEventListener("resize", () => {
   window._rz = setTimeout(() => {
     autoGrowAll(); if (S.zoom === "page") applyZoom();
     placeIssuePop(); placePopEl($("#qPop"), $("#qBadge"));
+    if ($("#capPop") && $("#capPop").classList.contains("on")) {
+      placePopEl($("#capPop"), $("#capBadge"));
+    }
   }, 200);
 });
 
