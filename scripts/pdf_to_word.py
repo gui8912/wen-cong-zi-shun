@@ -801,7 +801,7 @@ def _preprocess_page(page, idx, debug, render_dpi):
     img = _render(page, dpi=render_dpi)
     ph, pw = img.shape[:2]
     stamp_regions: List[dict] = []
-    # 默认不涂白：实测药监章里压着一条水平清晰的「2023年02月02日」，
+    # 默认不涂白：实测某公章下压着一条水平清晰的具体日期文字，
     # 正是「备案日期」取值；涂白等于删真数据。环形残字交给行级判据处理。
     if deco_filter is not None and getattr(deco_filter, "WHITEN_STAMPS", False):
         try:
@@ -1278,7 +1278,7 @@ def _merge_two_passes(old_ls: List[Line], new_ls: List[Line],
         if j in used or not ol.text.strip():
             continue
         # "被覆盖"必须同时看横向重叠**和纵向邻近**：只看横向重叠会把同一列、
-        # 不同高度的行当成重复（实测把「4509024135461」当成"备案日期"那行覆盖了）。
+        # 不同高度的行当成重复（实测把一行 13 位编号当成"备案日期"那行覆盖了）。
         def covered(nl, ol=ol):
             if ov(ol, nl) < 0.3:
                 return False
@@ -1312,7 +1312,7 @@ def _reading_order(lines: List[Line], med_h: float) -> List[Line]:
 
     为什么需要：右对齐的编号/日期常被 OCR 拆成"值在左、标签在右"的两块，两块
     y0 只差几个像素，直接按 y0 排序就会把顺序颠倒（实测备案号会排成
-    "（桂玉）网械销售备字（2023）第 / 备案号： / 00001号"）。
+    "（某地名）网械销售备字（某年）第 / 备案号： / 编号末段"）。
     """
     items = sorted(lines, key=lambda l: (l.page, l.col, l.y0, l.x0))
     tol = max(6.0, med_h * 0.45)
