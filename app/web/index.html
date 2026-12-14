@@ -262,6 +262,20 @@
   }
   .ov-res-h{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--pp-bar-fg,#dfe6f0)}
   .ov-res-h .grow{flex:1}
+  .ov-res.hot{border-color:#22c9a0;box-shadow:0 0 0 1px #22c9a055,0 10px 30px rgba(0,0,0,.45)}
+  .ov-res-list{display:flex;flex-direction:column;gap:6px;max-height:38vh;overflow:auto}
+  .ov-item{
+    display:flex;flex-direction:column;gap:3px;padding:7px 9px;border-radius:7px;
+    background:var(--pp-pg-bg,#0f141b);border:1px solid var(--pp-bar-line,#2a3340);
+  }
+  .ov-item .ov-why{font-size:11px;line-height:1.5;color:#eab308}
+  .ov-item .ov-txt{
+    font:12.5px/1.75 "Microsoft YaHei",sans-serif;
+    color:var(--pp-bar-fg,#e6eaf2);white-space:pre-wrap;word-break:break-word;
+  }
+  .ov-item .ov-w{align-self:flex-end}
+  .ov-bar.hint{animation:ovhint 1s ease-out 2}
+  @keyframes ovhint{0%{box-shadow:inset 0 0 0 1px #22c9a0}100%{box-shadow:inset 0 0 0 1px transparent}}
   .ov-res textarea{
     width:100%;height:92px;resize:vertical;border-radius:6px;padding:6px 8px;
     background:var(--pp-pg-bg,#0f141b);color:var(--pp-bar-fg,#e6eaf2);
@@ -514,12 +528,13 @@
       </div>
       <div class="ov-res" id="ovRes" hidden>
         <div class="ov-res-h">
-          <b>框选识别结果</b><span id="ovResN"></span>
+          <b id="ovResTitle">没写进右栏</b><span id="ovResN"></span>
           <div class="grow"></div>
           <button class="btn ghost sm" id="ovResCopy">复制全部</button>
           <button class="btn ghost sm" id="ovResClose">关闭</button>
         </div>
-        <textarea id="ovResTxt" readonly spellcheck="false"></textarea>
+        <div class="ov-res-list" id="ovResList"></div>
+        <textarea id="ovResTxt" readonly spellcheck="false" hidden></textarea>
       </div>
     </section>
 
@@ -561,7 +576,7 @@ const S = {
   upload: null, jobs: [], cur: null, es: null, evCursor: 0,
   blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
   ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
-  ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0,
+  ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
 };
 
 function toast(msg, bad) {
@@ -764,10 +779,12 @@ async function openJob(id) {
   if (S.es) { S.es.close(); S.es = null; }
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
   S.blocks = null; S.byI = {}; S.dirty = 0; S.page = 1; S.ovOn = false; S.loaded = false;
-  S.ovSel = new Set(); S.ovData = {};
+  S.ovSel = new Set(); S.ovData = {}; S.ovMiss = []; S.lastField = null;
   $("#ovChk").checked = false;
   $("#ovBar").hidden = true;
   $("#ovRes").hidden = true;
+  $("#ovResList").innerHTML = "";
+  $("#ovResTxt").value = "";
   loadOvGeo();
   $("#editorView").hidden = false;
   document.body.classList.add("editing");
@@ -1114,11 +1131,11 @@ function paintOv(page) {
 function updateOvBar() {
   const n = S.ovSel.size;
   const c = $("#ovCnt");
-  if (c) c.textContent = n ? "已选 " + n + " 框" : "";
+  if (c) c.textContent = n ? "已选 " + n + " 框" : "未选框";
   const go = $("#ovGo");
   if (!go) return;
-  const busy = !S.cur || S.cur.status === "running" || S.cur.status === "queued";
-  go.disabled = !n || busy;
+  // 按钮永不禁用：没选中时点了也要有话说，禁用的按钮只会让人以为功能坏了
+  go.disabled = !!go._busy;
   if (!go._busy) go.textContent = n > 1 ? "重识别选中（" + n + "）" : "重识别选中";
 }
 
@@ -1286,27 +1303,83 @@ function flashBlock(i) {
   setTimeout(() => el.classList.remove("flash"), 1200);
 }
 
-function showOvRes(list) {
+/* 结果面板：把"没能自动写进右栏"的几条摆出来，逐条给原因和一个去处（写到光标所在段）。
+   以前只弹一句 2.8 秒就消失的 toast，定位失败时用户看到的就是"点了没反应"。 */
+function showOvRes(list, note) {
   const box = $("#ovRes");
   if (!box) return;
-  $("#ovResN").textContent = list.length + " 处没对上段落，可复制后粘到右栏";
-  $("#ovResTxt").value = list.map((x) => x.text).join("\n");
+  S.ovMiss = S.ovMiss || [];
+  list.forEach((it) => S.ovMiss.push(it));
+  const ul = $("#ovResList");
+  if (ul) {
+    ul.innerHTML = S.ovMiss.map((it, n) =>
+      '<div class="ov-item">' +
+        '<div class="ov-why">' + esc(it.why || "没对上段落") + "</div>" +
+        '<div class="ov-txt">' + esc(it.text) + "</div>" +
+        '<button class="btn ghost sm ov-w" data-n="' + n + '">写入右栏光标处</button>' +
+      "</div>").join("");
+  }
+  $("#ovResTxt").value = S.ovMiss.map((x) => x.text).join("\n");
+  $("#ovResN").textContent = S.ovMiss.length + " 处";
+  if (note) $("#ovResTitle").textContent = note;
   box.hidden = false;
+  box.classList.remove("hot");
+  void box.offsetWidth;
+  box.classList.add("hot");
+  setTimeout(() => box.classList.remove("hot"), 1800);
+}
+
+/* 写进"最后动过的那个输入框"：点面板按钮会抢走焦点，
+   所以焦点要提前记在 S.lastField 里，不能等点击时看 document.activeElement。 */
+function writeToCursor(text) {
+  const el = S.lastField;
+  const alive = el && el.isConnected && el.matches &&
+    el.matches("#paper textarea.edp,#paper textarea.edc");
+  if (!alive) { toast("先在右栏点一下要写进去的那一段，光标放好再点这里", true); return; }
+  const s = el.selectionStart != null ? el.selectionStart : el.value.length;
+  const e = el.selectionEnd != null ? el.selectionEnd : s;
+  el.value = el.value.slice(0, s) + text + el.value.slice(e);
+  el.selectionStart = el.selectionEnd = s + text.length;
+  autoGrow(el);
+  markDirtySoon();
+  el.focus();
+  if (el.dataset.i != null) flashBlock(+el.dataset.i);
+  toast("已写入右栏，记得 Ctrl+S 保存修订");
 }
 
 async function ovReocr() {
-  if (!S.cur) return;
-  const page = S.page;
-  const keys = [...S.ovSel].filter((k) => ovKeyPage(k) === page && ovGeom(k));
-  if (!keys.length) { toast("先在左栏点选要识别的框", true); return; }
   const go = $("#ovGo");
-  go._busy = true;
-  go.disabled = true;
-  go.textContent = "识别中…";
+  if (go && go._busy) return;
+  if (!S.cur) { toast("先打开一份材料", true); return; }
+  if (S.cur.status === "running" || S.cur.status === "queued") {
+    toast("任务还在转换，等它完成再框选", true);
+    return;
+  }
+  /* 每一种"点不动"的原因都要当场说出来：按钮曾经是 disabled 的，
+     没选中框时点了既没请求也没提示，看起来就是功能坏了。 */
+  const sel = [...S.ovSel];
+  if (!sel.length) {
+    toast("先在左栏点一下要识别的框（Shift 多选，或点「本页全选」）", true);
+    const bar = $("#ovBar");
+    if (bar) { bar.classList.remove("hint"); void bar.offsetWidth; bar.classList.add("hint"); }
+    return;
+  }
+  const page = S.page;
+  const keys = sel.filter((k) => ovKeyPage(k) === page && ovGeom(k));
+  if (!keys.length) {
+    const pages = [...new Set(sel.map(ovKeyPage))].sort((a, b) => a - b).join("、");
+    toast("选中的框在第 " + pages + " 页，先把左栏翻到那一页", true);
+    return;
+  }
+  const go2 = $("#ovGo");
+  if (go2) { go2._busy = true; go2.disabled = true; go2.textContent = "识别中…"; }
+  S.ovMiss = [];
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 150000);
   try {
     const r = await api("/api/jobs/" + S.cur.id + "/ocr-region", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ page, boxes: keys.map((k) => ovGeom(k)) }),
+      body: JSON.stringify({ page, boxes: keys.map((k) => ovGeom(k)) }), signal: ctl.signal,
     });
     const items = r.items || [];
     let hit = 0;
@@ -1315,7 +1388,10 @@ async function ovReocr() {
       const key = keys[idx];
       const line = ovLineOf(key);
       const txt = (it.text || "").trim();
-      if (!txt) { missed.push({ key, text: "（这个框里没识别出字）" }); return; }
+      if (!txt) {
+        missed.push({ key, text: "（框里没识别出字）", why: "框里没字：圈得太小或圈到空白区" });
+        return;
+      }
       const target = findBlockForText(page, line ? line.text : "", txt);
       const ta = target && document.querySelector('#paper textarea.edp[data-i="' + target.i + '"]');
       let out = ta ? spliceByNeedle(ta.value, line ? line.text : "", txt) : null;
@@ -1324,7 +1400,15 @@ async function ovReocr() {
         const own = normChars(target.orig != null ? target.orig : target.text);
         if (own && own === normChars(line ? line.text : txt)) out = txt;
       }
-      if (out == null) { missed.push({ key, text: txt }); return; }
+      if (out == null) {
+        const why = !target
+          ? (line && line.dropped
+              ? "这行转换时被判成页眉/页脚丢弃了，成稿里没有它"
+              : "成稿里找不到和这行对得上的段落")
+          : "定位到了段落，但右栏里没有对应的输入框";
+        missed.push({ key, text: txt, why });
+        return;
+      }
       ta.value = out;
       autoGrow(ta);
       hit++;
@@ -1335,15 +1419,18 @@ async function ovReocr() {
       scrollToBlock(touched[0]);
       touched.forEach(flashBlock);
     }
-    if (missed.length) showOvRes(missed);
-    else $("#ovRes").hidden = true;
+    if (missed.length) showOvRes(missed, hit ? "另有没写进右栏的" : "没写进右栏");
     const secs = r.elapsed != null ? "，" + r.elapsed + "s" : "";
     if (hit) toast("已替换 " + hit + " 处，记得保存修订" + secs);
-    else toast(missed.length ? "没对上段落，结果在下方面板里" + secs : "框里没识别出字" + secs, true);
+    else toast(missed.length ? "没写进右栏，原因和结果都在左下面板" + secs : "框里没识别出字" + secs, true);
   } catch (e) {
-    toast(e.message, true);
+    const msg = e && e.name === "AbortError"
+      ? "识别超时（150s 没回音），已放弃——再点一次会重起识别进程"
+      : (e && e.message) || "识别失败";
+    toast(msg, true);
   } finally {
-    go._busy = false;
+    clearTimeout(timer);
+    if (go2) go2._busy = false;
     updateOvBar();
   }
 }
@@ -1769,6 +1856,7 @@ $("#ovChk").onchange = (e) => {
     $$(".ovl").forEach((s) => { s.innerHTML = ""; s.classList.remove("act"); });
     const res = $("#ovRes");
     if (res) res.hidden = true;
+    S.ovMiss = [];
   }
   updateOvBar();
 };
@@ -1798,6 +1886,18 @@ $("#ovAll").onclick = () => {
 };
 $("#ovNone").onclick = () => { S.ovSel.clear(); paintOv(S.page); };
 $("#ovResClose").onclick = () => { $("#ovRes").hidden = true; };
+// 面板里每条的「写入右栏光标处」：点按钮会抢焦点，所以焦点是提前记下的 S.lastField
+$("#ovResList").addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("button.ov-w");
+  if (!b) return;
+  const it = (S.ovMiss || [])[+b.dataset.n];
+  if (it) writeToCursor(it.text);
+});
+// 记住最后动过的右栏输入框（写回时用）
+document.addEventListener("focusin", (e) => {
+  const t = e.target;
+  if (t && t.matches && t.matches("#paper textarea.edp,#paper textarea.edc")) S.lastField = t;
+});
 $("#ovResCopy").onclick = async () => {
   const t = $("#ovResTxt");
   t.select();

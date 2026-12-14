@@ -617,6 +617,31 @@ class TestOcrRegion(unittest.TestCase):
         self.assertIn('e.key === "Enter"', html)
         self.assertIn("ovReocr();", html)
 
+    def test_click_always_answers(self):
+        """点「重识别选中」必须有反应。
+
+        线上出过一次"点了没反应"：按钮是 disabled 的（没选中框），点下去既不发请求
+        也不弹提示，用户只能判定功能坏了。所以按钮不再按选中数禁用，
+        没选中/翻了页/超时这三种"点不动"都必须当场说出原因。
+        """
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("go.disabled = !!go._busy", html)
+        self.assertNotIn("go.disabled = !n", html)
+        self.assertIn("先在左栏点一下要识别的框", html)      # 没选中
+        self.assertIn("先把左栏翻到那一页", html)            # 框在别的页
+        self.assertIn("识别超时", html)                     # 请求超时
+        self.assertIn("AbortController", html)
+        # 失败不再只有 2.8 秒的 toast：要落到面板，逐条写原因，并给出路
+        self.assertIn("这行转换时被判成页眉/页脚丢弃了", html)
+        self.assertIn("function writeToCursor", html)
+        self.assertIn('id="ovResList"', html)
+        with open(os.path.join(ROOT, "app", "server.py"), encoding="utf-8") as f:
+            srv = f.read()
+        # 常驻进程读 stdout 必须带超时，否则一次卡住就是永久"识别中…"
+        self.assertIn("OCR_CALL_TIMEOUT", srv)
+        self.assertIn("box.get(timeout=timeout)", srv)
+
 
 class TestClearJobs(unittest.TestCase):
     """首页「清空」：只删真任务目录，跑着的先取消不删，目录外的绝不碰。"""

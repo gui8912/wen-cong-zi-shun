@@ -166,11 +166,15 @@ def _child_env() -> dict:
 # 等于把最常见的操作做成最慢的操作。这里拉起来一直养着，请求走 stdin/stdout。
 _OCR_PROC = None
 _OCR_PLOCK = threading.Lock()
+# 读 stdout 必须带超时：子进程一旦卡住（畸形裁图、模型异常），readline 会永久阻塞，
+# 前端就永远停在"识别中…"，用户看到的就是"点了没反应"。
+OCR_CALL_TIMEOUT = 120.0
 
 
-def _ocr_call(req: dict) -> dict:
+def _ocr_call(req: dict, timeout: float | None = None) -> dict:
     """向常驻区域识别进程发一条请求，拿回一条 JSON。异常时杀掉进程下次重建。"""
     global _OCR_PROC
+    timeout = OCR_CALL_TIMEOUT if timeout is None else float(timeout)
     with _OCR_PLOCK:
         try:
             if _OCR_PROC is None or _OCR_PROC.poll() is not None:
@@ -179,9 +183,24 @@ def _ocr_call(req: dict) -> dict:
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     text=True, encoding="utf-8", errors="replace", bufsize=1,
                     env=_child_env())
-            _OCR_PROC.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-            _OCR_PROC.stdin.flush()
-            line = _OCR_PROC.stdout.readline()
+            proc = _OCR_PROC
+            proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+            box: queue.Queue = queue.Queue(maxsize=1)
+
+            def _read() -> None:
+                try:
+                    box.put(proc.stdout.readline())
+                except Exception as e:      # 管道被关掉
+                    box.put(e)
+
+            threading.Thread(target=_read, daemon=True).start()
+            try:
+                line = box.get(timeout=timeout)
+            except queue.Empty:
+                raise RuntimeError(f"识别进程 {max(1, int(timeout))} 秒没回音，已重启，请再点一次")
+            if isinstance(line, Exception):
+                raise line
             if not line:
                 raise RuntimeError("识别进程已退出（可再试一次）")
             return json.loads(line)
