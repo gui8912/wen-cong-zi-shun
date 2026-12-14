@@ -1335,7 +1335,9 @@ function renderCapPop() {
   const pop = $("#capPop");
   const d = S.limits;
   if (!d || !(d.pages || []).length) {
-    pop.innerHTML = '<div class="empty">没发现这套流程认不了的内容。</div>';
+    // 空清单要分清"查了没发现"和"没查成"：后者不该出现，出现了就得说清是没查
+    const adv = (d && d.summary && d.summary.advice) || "这套流程认不了的内容：没有";
+    pop.innerHTML = '<div class="empty">' + esc(adv) + "</div>";
     return;
   }
   const rows = d.pages || [];

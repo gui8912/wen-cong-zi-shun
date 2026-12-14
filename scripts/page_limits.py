@@ -278,7 +278,13 @@ def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
 
     打不开原 PDF 一律返回 {}，不返回"没发现问题"——"查不了"和"查过没问题"
     是两件事，把前者写成后者，等于给了张空白的通行证。
+
+    注意 `fitz.open(None)` 不抛错，它开出一个 0 页的空文档——所以路径空/不存在
+    必须在开文档之前挡掉，否则"原件不在"会一路走到 `pages: []`，
+    长得和"查过没发现"一模一样。
     """
+    if not pdf_path or not os.path.isfile(str(pdf_path)):
+        return {}
     try:
         import fitz  # type: ignore
     except Exception:
@@ -290,12 +296,17 @@ def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
         return {}
     try:
         total = doc.page_count
+        if total <= 0:
+            return {}          # 0 页不是"没问题"，是没得查
         f_rows = _formula_rows(paragraphs or [])
         want = {int(p) for p in (pages or []) if 1 <= int(p) <= total}
         if not pages:
             want = set(range(1, total + 1))
         # 算式行可能落在没被要求看的页上：既然已经识别出这些文本，顺手一起报
         want |= {p for p in f_rows if 1 <= p <= total}
+        # 真要看的页数：total 记的是"有问题的页数"，0 页受检和"查了 30 页都没事"
+        # 在数字上一模一样。分开放，调用方才有办法分辨。
+        checked = len(want)
         for pno in sorted(want):
             page = doc[pno - 1]
             kinds: List[str] = []
@@ -331,26 +342,34 @@ def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
             doc.close()
         except Exception:
             pass
-    return {"pages": rows, "summary": summarize(rows)}
+    return {"pages": rows, "summary": summarize(rows, checked=checked)}
 
 
-def summarize(rows: Sequence[Dict]) -> Dict:
-    """整篇一句：几页里有现在认不了的内容，分别是什么。"""
+def summarize(rows: Sequence[Dict], checked: Optional[int] = None) -> Dict:
+    """整篇一句：几页里有现在认不了的内容，分别是什么。
+
+    checked 是实际受检页数（缺省按"每页都有问题"退算，只为老调用方便）；
+    它和 total 分开：total=0 + checked=30 才是"这 30 页查过、没认不了的"。
+    """
     pages = [int(r.get("page") or 0) for r in rows if r.get("page")]
     cnt: Dict[str, int] = {}
     for r in rows:
         for k in r.get("kinds") or []:
             cnt[k] = cnt.get(k, 0) + 1
+    if checked is None:
+        checked = len(pages)
     if not pages:
-        return {"total": 0, "pages": [], "kinds": cnt,
-                "advice": "没发现这套流程认不了的内容"}
+        return {"total": 0, "pages": [], "kinds": cnt, "checked": checked,
+                "advice": "查了 %d 页，没发现这套流程认不了的内容" % checked
+                if checked else "没检查任何页（原件可能不在）"}
     ps = "、".join(str(p) for p in pages[:8]) + ("…" if len(pages) > 8 else "")
     bits = []
     for k in ("vertical", "imgtext", "formula"):
         if cnt.get(k):
             bits.append("%s %d 页" % (KIND_NAME[k], cnt[k]))
     advice = "第 %s 页有现在认不了的内容（%s）：这几处别直接信，也要人工补" % (ps, "，".join(bits))
-    return {"total": len(pages), "pages": pages, "kinds": cnt, "advice": advice}
+    return {"total": len(pages), "pages": pages, "kinds": cnt, "checked": checked,
+            "advice": advice}
 
 
 def load_paragraphs(job_dir: str) -> List[Dict]:

@@ -356,11 +356,19 @@ def check_pdf(pdf_path: str, dpi: int = 200, pages: Optional[Sequence[int]] = No
 
     渲染 dpi 默认 200：量物理条件够用（指标都按 pt/归一化口径），
     比 300dpi 快一半；真到认字时才用 300，两件事互不影响。
+
+    路径空/文件不在返回 {}，不返回"没有可体检的页面"这类空结论——
+    `fitz.open(None)` 不报错，会给你一个 0 页空文档，一路走成"体检过了"。
+    更糟的是调用方拿到这份空结论会把手上的好结论覆盖掉。
     """
+    if not pdf_path or not os.path.isfile(str(pdf_path)):
+        return {}
     import fitz  # type: ignore
     out: List[Dict] = []
     with fitz.open(pdf_path) as doc:
         total = doc.page_count
+        if total <= 0:
+            return {}          # 0 页不是"干净"，是没得看
         want = sorted({int(p) for p in (pages or []) if 1 <= int(p) <= total}) or list(range(1, total + 1))
         for pno in want:
             page = doc[pno - 1]

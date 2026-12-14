@@ -764,6 +764,10 @@ def _quality_check(job, pages=None) -> dict:
     except Exception as e:
         job.log(f"WARN: 体检失败（{e}），跳过")
         return {}
+    if not res:
+        # 原件不在/0 页：空结论不能写盘，否则把上次的好体检覆盖成"没有可体检的页面"
+        job.log("WARN: 体检没能进行（原 PDF 可能已移走），保留上次结论")
+        return {}
     rows = res.get("pages") or []
     if pages:
         old = {}
@@ -813,6 +817,11 @@ def _limits_check(job) -> dict:
     if not res:
         # 空结果不能当"查过没问题"写盘——那是给一张空白通行证
         job.log("WARN: 能力边界没能检查（原 PDF 可能已移走），跳过")
+        return {}
+    if not int((res.get("summary") or {}).get("checked") or 0):
+        # 一页都没受检：total=0 长得跟"查完没发现"一样，但含义是"没查"，
+        # 写进盘就等于替这份稿子背书
+        job.log("WARN: 能力边界没查到任何页（原件可能已移走），跳过")
         return {}
     try:
         with open(job.limits, "w", encoding="utf-8") as f:
@@ -1690,8 +1699,9 @@ class Handler(BaseHTTPRequestHandler):
                 data = None
         if data is None:
             data = _limits_check(job)
-            job.summary["limits"] = (data or {}).get("summary") or {}
             if data:
+                # 只在真查到了才回写摘要：空结果写回去，会把上次查到的结论抹成"没问题"
+                job.summary["limits"] = data.get("summary") or {}
                 try:
                     job.save()
                 except Exception:

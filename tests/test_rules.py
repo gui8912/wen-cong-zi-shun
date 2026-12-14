@@ -2021,12 +2021,14 @@ class TestQualityApi(unittest.TestCase):
             self.assertIn("summary", json.load(f))
 
     def test_missing_pdf_does_not_raise(self):
+        """原件不在只记一行日志、不抛也不写盘（写盘就把上次结论覆盖了）。"""
         import server
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         job = self._job(os.path.join(d, "nope.pdf"))
         self.assertEqual(server._quality_check(job), {})
-        self.assertTrue(any("体检失败" in x for x in job.logs))
+        self.assertFalse(os.path.isfile(job.quality))
+        self.assertTrue(any("保留上次结论" in x for x in job.logs))
 
 
 # --------------------------------------------------------------------------- #
@@ -2200,6 +2202,71 @@ class TestPageLimits(unittest.TestCase):
         """打不开原 PDF 返回空，而不是"没发现问题"——后者等于发空白通行证。"""
         r = page_limits.analyze(os.path.join(self.d, "nope.pdf"))
         self.assertEqual(r, {})
+
+    def test_none_path_is_not_a_pass(self):
+        """`fitz.open(None)` 不报错，会给一个 0 页空文档——最容易漏的假通行证。
+
+        路径是 None 时若一路走到 pages: []，长得和"查过没发现"一模一样，
+        于是"原件不在"被写成"没问题"，还会落盘。
+        """
+        self.assertEqual(page_limits.analyze(None), {})
+        self.assertEqual(page_limits.analyze(""), {})
+
+    def test_zero_page_pdf_is_not_a_pass(self):
+        """0 页文档只有 `fitz.open(None)` 造得出来（PyMuPDF 不让存 0 页），
+        所以这里替掉 fitz 模块，专测那道 total<=0 的闸。"""
+        import sys
+        import fitz as real
+        p = _scan_pdf(os.path.join(self.d, "one.pdf"), _horiz_text())
+
+        class _Empty:
+            page_count = 0
+            def close(self):
+                pass
+
+        class _Fitz:
+            @staticmethod
+            def open(*a, **k):
+                return _Empty()
+
+        old = sys.modules.get("fitz")
+        sys.modules["fitz"] = _Fitz
+        self.addCleanup(sys.modules.__setitem__, "fitz", old or real)
+        self.assertEqual(page_limits.analyze(p), {})
+
+    def test_summary_separates_checked_from_found(self):
+        """total 是有问题的页数，checked 是受检页数：0 和 0 不是一回事。"""
+        s = page_limits.summarize([], checked=30)
+        self.assertEqual(s["total"], 0)
+        self.assertEqual(s["checked"], 30)
+        self.assertIn("查了 30 页", s["advice"])
+        s0 = page_limits.summarize([], checked=0)
+        self.assertIn("没检查任何页", s0["advice"])
+        self.assertNotIn("没发现", s0["advice"])
+
+    def test_quality_none_path_returns_empty(self):
+        """体检同理：空路径不能返回"没有可体检的页面"这种非空结论。"""
+        self.assertEqual(page_quality.check_pdf(None), {})
+
+    def test_quality_empty_result_does_not_overwrite(self):
+        """拿不到原件时，上次的好体检不能被一份空结论覆盖。"""
+        import server
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = _scan_pdf(os.path.join(d, "q.pdf"), _horiz_text())
+        q = os.path.join(d, "page_quality.json")
+        job = type("J", (), {
+            "pdf_path": p, "dir": d, "quality": q,
+            "logs": [], "log": lambda self, m: self.logs.append(m),
+        })()
+        self.assertTrue(server._quality_check(job).get("pages"))
+        with open(q, encoding="utf-8") as f:
+            before = f.read()
+        os.remove(p)                        # 原件没了
+        self.assertEqual(server._quality_check(job), {})
+        with open(q, encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+        self.assertTrue(any("保留上次结论" in x for x in job.logs))
 
     def test_server_writes_and_reads_back(self):
         """落盘 + 读回；原 PDF 没了必须返回 {}，不能把"查不了"当"没问题"。"""
