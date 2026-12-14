@@ -43,6 +43,12 @@ WORK_DIR = os.environ.get("PDF2WORD_WORK_DIR") or os.path.join(SKILL_DIR, "work"
 UPLOAD_DIR = os.path.join(WORK_DIR, "_uploads")
 RESULT_CACHE = os.path.join(WORK_DIR, "_resultcache")  # 内容寻址：同文件同参数跨任务复用
 
+# 数字/编号校验是纯文本规则，直接 import scripts/ 下那一份——自检报告和工作台清单
+# 必须同一个口径，否则报告说 3 处、界面说 5 处，人不知道该信哪个。
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import numcheck            # noqa: E402
+
 
 def _file_sha256(path: str, limit: int = 64 << 20) -> str:
     """文件内容的 hash；大只读前 64MB（PDF 正文足够区分，避免大件每次重读全量）。"""
@@ -347,6 +353,91 @@ def _issue_items(base: dict, thr: float = ISSUE_THR):
     # 先页后行位置：核对时顺着往下走，不用来回跳
     items.sort(key=lambda x: (x["page"], float((x.get("box") or [0, 0, 0, 1])[1] or 0)))
     return items, low, dropped
+
+
+_LINE_KINDS = ("low", "dropped")
+
+
+def _num_items(job):
+    """数字与编号专项：金额大小写互校、全角数字、千分位错位、序号跳号/重号/体例。
+
+    OCR 认错偏旁，人一眼就看出来；数字错一位（3 万变 30 万、第 3 条跳成第 5 条）
+    字形上完全正常，只有逐位对着原件比才看得见——这类「看起来没问题」才是校对
+    真正会漏的。所以单列一类，跟低置信行一起摆进同一张清单。
+
+    读的是「原稿 + 已存改动」的合并态（blocks.json + edits.json），不是底稿：
+    改对一处就该少报一处，拿底稿算的话，人改完刷新照旧指着那一行，等于告诉人
+    「你改的没用」。老任务没有 blocks.json 时退回底稿段落，只能按原文找位置。
+    """
+    blocks, edits, raw = [], {}, None
+    try:
+        with open(job.blocks, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        raw = None
+    if isinstance(raw, list) and raw:
+        try:
+            with open(job.edits, encoding="utf-8") as f:
+                edits = json.load(f) or {}
+        except Exception:
+            edits = {}
+        ep = edits.get("paras") or {}
+        ec = edits.get("cells") or {}
+        et = edits.get("tables") or {}
+        for i, b in enumerate(raw):
+            page = b.get("page") or 1
+            kind = b.get("kind")
+            if kind in ("para", "heading"):
+                blocks.append({"blk": i, "page": page, "where": "para",
+                               "text": ep.get(str(i), b.get("text") or "")})
+            elif kind == "table":
+                grid = _clean_grid(et.get(str(i)))
+                if grid:
+                    rows = grid
+                else:
+                    rows = [[ec.get("%d:%d:%d" % (i, r, c), cell) if isinstance(cell, str) else ""
+                             for c, cell in enumerate(row)]
+                            for r, row in enumerate(b.get("rows") or [])]
+                for r, row in enumerate(rows):
+                    for c, cell in enumerate(row):
+                        if (cell or "").strip():
+                            # 单元格各自成块：金额表里两个数对不上，正是最该抓的
+                            blocks.append({"blk": i, "page": page, "where": "cell",
+                                           "cell": "%d:%d:%d" % (i, r, c), "text": cell})
+    else:
+        try:
+            with open(job.base, encoding="utf-8") as f:
+                paras = json.load(f).get("paragraphs") or []
+        except Exception:
+            paras = []
+        for p in paras:
+            if (p.get("text") or "").strip():
+                blocks.append({"blk": -1, "page": p.get("page") or 1, "where": "para",
+                               "text": p.get("text") or ""})
+    items = numcheck.check_texts(blocks)
+    for it in items:
+        it["tag"] = numcheck.KIND_LABEL.get(it.get("kind"), it.get("kind"))
+        # 块内疑点没有框坐标，用块下标占位：同一段同一句每次算出来的键都一样，
+        # 「已核」才存得住；格子按 text 区分，同表不同格不会撞键。
+        it["key"] = _issue_key(it["kind"], it["page"], [it.get("blk") if it.get("blk") is not None else 0, 0],
+                               (it.get("hit") or "") + "\x00" + (it.get("text") or ""))
+    return items
+
+
+def _issue_order(it):
+    """清单排序：先按页；同一页先认字（行位置），再数字与编号（块顺序）。
+
+    行级疑点有框坐标，块级没有——拿一个占位序号糊在一起，等于每次刷新顺序都可能变，
+    人核到一半回来找不到原来那条。
+    """
+    page = int(it.get("page") or 0)
+    if it.get("kind") in _LINE_KINDS:
+        try:
+            y = float((it.get("box") or [0, 0, 0, 1])[1] or 0)
+        except Exception:
+            y = 0.0
+        return (page, 0, y)
+    return (page, 1, float(it.get("blk") if it.get("blk") is not None else 0))
 
 
 def _ack_path(job) -> str:
@@ -1335,6 +1426,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(f"底稿读取失败: {e}", 500)
 
         items, low, dropped = _issue_items(base)
+        num = _num_items(job)
+        items = items + num
+        items.sort(key=_issue_order)
         ack = _load_ack(job)
         for it in items:
             it["acked"] = it["key"] in ack
@@ -1352,6 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
                 notes = []
         return self._json({"ok": True, "threshold": ISSUE_THR,
                            "counts": {"total": len(items), "low": low, "dropped": dropped,
+                                      "num": len(num),
                                       "acked": len(items) - open_n, "open": open_n},
                            "items": items, "notes": notes})
 
@@ -1372,6 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._err(f"底稿读取失败: {e}", 500)
         items, _low, _dropped = _issue_items(base)
+        items = items + _num_items(job)
         known = {it["key"]: it for it in items}
 
         on = bool(body.get("ack", True))

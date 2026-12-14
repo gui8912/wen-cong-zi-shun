@@ -182,6 +182,10 @@
     word-break:break-all;
   }
   .issue-pop .ii.dropped .hd b{color:#9dc0ff}
+  /* 数字与编号：不是「认不准」，是「认得太像」——字形没问题才最容易被放过，
+     给一个与置信度不同的颜色，别和低置信混成一片黄。 */
+  .issue-pop .ii.num .hd b{color:#f0a878}
+  .issue-pop .ii.num .tx{color:#cfd8e4}
   .issue-pop .ii.acked .go{opacity:.45}
   .issue-pop .ii.acked .tx{text-decoration:line-through;text-decoration-color:#4a5566}
   .issue-pop .ii .ck{
@@ -1010,6 +1014,7 @@ function renderIssueChip(auditKinds) {
   chip.classList.toggle("done", open === 0);
   chip.textContent = open ? open + " 处待核" : "疑点已核完";
   chip.title = "低置信 " + c.low + " 行 · 被剔 " + c.dropped + " 行"
+    + (c.num ? " · 数字编号 " + c.num + " 处" : "")
     + " · 已核 " + (n - open) + "/" + n + " 处"
     + (v ? " · 逐行复核存疑 " + v.doubts + " 处" : "")
     + (auditKinds ? " · 另有 " + auditKinds + " 类整篇提醒" : "")
@@ -1111,6 +1116,7 @@ function renderIssuePop() {
   const open = items.length - acked;
   let h = '<div class="ih"><b style="color:#f0d089">疑点清单</b>'
     + "<span>低置信 " + c.low + "</span><span>被剔 " + c.dropped + "</span>"
+    + (c.num ? "<span>数字编号 " + c.num + "</span>" : "")
     + (items.length ? "<span>已核 " + acked + "/" + items.length + "</span>" : "")
     + '<span class="grow"></span>'
     + (items.length
@@ -1120,14 +1126,19 @@ function renderIssuePop() {
       : "")
     + "</div>";
   items.forEach((it, n) => {
+    const line = it.kind === "low" || it.kind === "dropped";
+    // 数字类疑点：字形上看不出来，标题直接给结论（跳号/对不上/全角…），不给置信度
+    const label = line ? (it.kind === "dropped" ? "已剔除" : "低置信") : (it.tag || "数字编号");
     h += '<div class="ii' + (it.kind === "dropped" ? " dropped" : "")
+      + (line ? "" : " num")
       + (it.acked ? " acked" : "") + '">'
       + '<button class="go" data-n="' + n + '">'
-      + '<div class="hd"><b>' + (it.kind === "dropped" ? "已剔除" : "低置信") + "</b>"
+      + '<div class="hd"><b>' + esc(label) + "</b>"
       + "<span>第 " + it.page + " 页</span>"
       + (it.kind === "low" ? "<span>" + Number(it.score).toFixed(2) + "</span>" : "")
+      + (!line && it.where === "cell" ? "<span>表格</span>" : "")
       + (it.acked ? '<span class="ok">已核</span>' : "")
-      + '</div><div class="tx">' + esc(it.text) + "</div></button>"
+      + '</div><div class="tx">' + esc(line ? it.text : (it.why || it.text)) + "</div></button>"
       + '<button class="ck" data-k="' + esc(it.key || "") + '" data-on="' + (it.acked ? "0" : "1") + '"'
       + ' title="' + (it.acked ? "撤销「已核」，重新算作待核" : "这一处我看过了") + '">✓</button>'
       + "</div>";
@@ -1158,6 +1169,16 @@ function renderIssuePop() {
   }
 }
 
+/* 选中框里的那一段字。命中的是「全角数字」「12,34」这种短片段，
+   按去空白后的位置映射回去，别拿原始下标乱套。 */
+function selectInField(el, needle) {
+  if (!el || !needle) return false;
+  const m = normMap(el.value), p = m.s.indexOf(needle);
+  if (p < 0) return false;
+  try { el.setSelectionRange(m.pos[p], m.pos[p + needle.length - 1] + 1); } catch (_) {}
+  return true;
+}
+
 /* 送到那一段：先翻左栏到那一页（好对照原图），再在右栏找含这段原文的段，
    滚过去、闪一下、把这段字选中——核对时眼睛和手都落在同一处，不用再自己找。 */
 function gotoIssue(it) {
@@ -1165,6 +1186,22 @@ function gotoIssue(it) {
   closeIssuePop();
   const page = it.page || 1;
   if (S.page !== page) { S.page = page; renderPages(); }
+  // 数字与编号类带块下标：直接落到那一块，比按原文找稳（原文可能已经被人改过；
+  // 改过的就该在这里找不到——那说明修好了，不该再把光标拖回旧位置）
+  if (typeof it.blk === "number" && it.blk >= 0) {
+    const box = document.querySelector('#paper .blk[data-i="' + it.blk + '"]');
+    const fld = it.cell
+      ? document.querySelector('#paper textarea.edc[data-k="' + it.cell + '"]')
+      : document.querySelector('#paper textarea.edp[data-i="' + it.blk + '"]');
+    if (box) { scrollToBlock(it.blk); flashBlock(it.blk); }
+    const got = selectInField(fld, normChars(it.hit || ""));
+    if (fld) fld.focus();
+    toast("已定位：" + (it.tag || "数字与编号") + " · 第 " + page + " 页"
+      + (it.cell ? "（表格）" : "") + (got ? "「" + (it.hit || "").slice(0, 12) + "」" : ""),
+      !got);
+    showAckBar(it);
+    return;
+  }
   const needle = normChars(it.text);
   let hit = null;
   if (needle) {
@@ -1202,7 +1239,7 @@ function showAckBar(it) {
   if (!bar) return;
   if (!it) { bar.hidden = true; return; }
   $("#ackTxt").textContent = "第 " + (it.page || 1) + " 页「"
-    + String(it.text || "").slice(0, 18) + "」";
+    + String(it.hit || it.text || "").slice(0, 18) + "」";
   $("#ackOk").textContent = it.acked ? "✓ 取消标记，下一条" : "✓ 核过，下一条";
   bar.hidden = false;
 }

@@ -24,6 +24,7 @@ import deco_filter
 import deskew
 import docx_style
 import md_out
+import numcheck
 import para_rules
 import pdf_to_word as P
 
@@ -1399,6 +1400,231 @@ class TestUndoStack(unittest.TestCase):
         src = self._fn("undoWipe()", "loadEditable")
         self.assertIn('top.kind !== "wipe"', src)
         self.assertIn("doUndo()", src)
+
+
+class TestNumCheck(unittest.TestCase):
+    """数字与编号：认字对了，数字也可能错。
+
+    OCR 认错偏旁一眼就看出来；数字错一位（3 万变 30 万、第 3 条跳成第 5 条）
+    字形上完全正常，只有逐位对着原件比才看得见。这里钉两头：该报的要报出来，
+    不该报的（差一层的两种写法、表格里的独立序号）别乱报。
+    """
+
+    def _items(self, texts, page=1):
+        return numcheck.check_texts([{"blk": i, "page": page, "text": t}
+                                     for i, t in enumerate(texts)])
+
+    def test_chinese_and_upper_money(self):
+        self.assertEqual(numcheck.cn_int("十一"), 11)
+        self.assertEqual(numcheck.cn_int("二十"), 20)
+        self.assertIsNone(numcheck.cn_int("甲乙"))       # 认不出就别报
+        self.assertEqual(numcheck.money_of_upper("叁万圆整"), 30000.0)
+        self.assertEqual(numcheck.money_of_upper("壹仟贰佰元整"), 1200.0)
+        self.assertAlmostEqual(
+            numcheck.money_of_upper("贰拾叁万肆仟伍佰陆拾柒元捌角玖分"), 234567.89)
+        self.assertIsNone(numcheck.money_of_upper("没有金额"))
+
+    def test_money_upper_lower_must_agree(self):
+        self.assertEqual(self._items(["合同金额：人民币叁万圆整（小写 30,000.00 元）"]), [])
+        bad = self._items(["合同金额：人民币叁万圆整（小写 3000 元）"])
+        self.assertEqual([i["kind"] for i in bad], ["money"])
+        # 两个数各是多少都要写清楚，人才知道该改哪一边
+        self.assertIn("30,000 元", bad[0]["why"])
+        self.assertIn("3,000 元", bad[0]["why"])
+        self.assertEqual(bad[0]["hit"], "叁万圆整")
+
+    def test_number_shape_suspects(self):
+        got = self._items(["预算 １２３４ 元，另有 12,34 元，还有 1234.567 元"])
+        self.assertEqual([i["kind"] for i in got], ["numfmt", "numfmt", "numfmt"])
+        hits = [i["hit"] for i in got]
+        self.assertIn("１２３４", hits)          # 全角：导出后检索/对账都对不上
+        self.assertIn("12,34", hits)             # 千分位错位：容易少数一位
+        self.assertIn("1234.567", hits)          # 金额小数超过两位
+
+    def test_sequence_jump_dup_back(self):
+        jump = self._items(["一、总体要求", "三、主要任务"])
+        self.assertEqual(jump[0]["kind"], "seq")
+        self.assertIn("缺「二、」", jump[0]["why"])
+
+        self.assertIn("重号", self._items(["1.材料", "1.设备"])[0]["why"])
+        self.assertIn("倒退", self._items(["二、甲", "一、乙"])[0]["why"])
+        # 缺得多就别把十几条序号全列出来，说清从哪到哪、共几条
+        far = self._items(["一、甲", "十一、乙"])[0]["why"]
+        self.assertIn("从「二、」到「十、」缺 9 条", far)
+
+    def test_style_change_only_within_level(self):
+        """同一个层级里全角括号变半角是硬错；不同层级本来就是两套写法，不算。"""
+        got = self._items(["（一）甲", "(二)乙"])
+        self.assertEqual([i["kind"] for i in got], ["numstyle"])
+        self.assertEqual(self._items(["一、甲", "1.乙"]), [])
+        # 同号不同写法只在「重号」里说一遍，不重复报体例
+        self.assertEqual([i["kind"] for i in self._items(["1.甲", "1、乙"])], ["seq"])
+
+    def test_cells_carry_coordinates_and_skip_sequence(self):
+        blocks = [{"blk": 0, "page": 1, "where": "para", "text": "一、甲"},
+                  {"blk": 1, "page": 1, "where": "para", "text": "二、乙"},
+                  {"blk": 9, "page": 1, "where": "cell", "cell": "9:1:2",
+                   "text": "１２３４"}]
+        got = numcheck.check_texts(blocks)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["cell"], "9:1:2")
+        self.assertEqual(got[0]["where"], "cell")
+
+    def test_no_page_zero_in_wording(self):
+        """自检报告里段落没有页号，文案不能写成「第 0 页」。"""
+        got = numcheck.check_texts([{"blk": 0, "page": 0, "text": "一、甲"},
+                                    {"blk": 1, "page": 0, "text": "三、乙"}])
+        self.assertNotIn("第 0 页", got[0]["why"])
+        self.assertIn("缺「二、」", got[0]["why"])
+
+    def test_kind_labels_are_shared(self):
+        """报告和界面用同一套叫法，别一处叫「金额大小写对不上」一处叫 money。"""
+        self.assertEqual(set(numcheck.KIND_LABEL), {"money", "numfmt", "seq", "numstyle"})
+
+
+class TestNumIssues(unittest.TestCase):
+    """数字与编号要进同一张清单、同一套「已核」——报告里有、界面里没有，人只会两个都不信。"""
+
+    def _handler(self):
+        import server
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        return server, FakeH()
+
+    def _job(self, blocks=None, lines=None, edits=None, base_paras=None):
+        import json
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        base = {"lines": lines or []}
+        if base_paras is not None:
+            base["paragraphs"] = base_paras
+        with open(os.path.join(d, "base.json"), "w", encoding="utf-8") as f:
+            json.dump(base, f, ensure_ascii=False)
+        if blocks is not None:
+            with open(os.path.join(d, "blocks.json"), "w", encoding="utf-8") as f:
+                json.dump(blocks, f, ensure_ascii=False)
+        if edits is not None:
+            with open(os.path.join(d, "edits.json"), "w", encoding="utf-8") as f:
+                json.dump(edits, f, ensure_ascii=False)
+        return type("J", (), {"base": os.path.join(d, "base.json"),
+                              "blocks": os.path.join(d, "blocks.json"),
+                              "edits": os.path.join(d, "edits.json"),
+                              "dir": d})()
+
+    def test_num_items_merge_into_issues(self):
+        server, h = self._handler()
+        job = self._job(
+            blocks=[{"kind": "para", "text": "一、总体要求", "page": 1, "level": 0},
+                    {"kind": "para", "text": "三、主要任务", "page": 2, "level": 0}],
+            lines=[{"page": 2, "text": "低置信行", "score": 0.5, "box": [10, 100, 300, 130]}])
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["counts"]["num"], 1)
+        self.assertEqual(out["counts"]["total"], 2)
+        # 同一页先看认字（行位置），再看数字编号（块顺序）
+        self.assertEqual([i["kind"] for i in out["items"]], ["low", "seq"])
+        self.assertEqual(out["items"][1]["tag"], "序号不连续")
+        self.assertEqual(out["items"][1]["blk"], 1)
+        self.assertTrue(out["items"][1]["key"])
+
+    def test_fixed_number_stops_being_reported(self):
+        """改对了就别再报：读的是「原稿 + 已改」，不是底稿。"""
+        server, h = self._handler()
+        job = self._job(blocks=[{"kind": "para", "text": "一、总体", "page": 1},
+                                {"kind": "para", "text": "三、主要", "page": 1}],
+                        edits={"paras": {"1": "二、主要"}})
+        self.assertEqual(server.Handler._issues(h, job)["counts"]["num"], 0)
+
+    def test_table_grid_edits_are_respected(self):
+        server, h = self._handler()
+        job = self._job(blocks=[{"kind": "table", "rows": [["１２３４", "元"]], "page": 1}],
+                        edits={"tables": {"0": [["1234", "元"]]}})
+        self.assertEqual(server.Handler._issues(h, job)["counts"]["num"], 0)
+
+    def test_cell_issue_is_ackable_and_jumpable(self):
+        server, h = self._handler()
+        job = self._job(blocks=[{"kind": "table", "rows": [["１２３４", "元"]], "page": 1}])
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["counts"]["num"], 1)
+        it = out["items"][0]
+        self.assertEqual(it["cell"], "0:0:0")        # 前端按这个 data-k 落到那一格
+        self.assertEqual(it["blk"], 0)
+        r = server.Handler._ack_issues(h, job, {"keys": [it["key"]], "ack": True})
+        self.assertTrue(r["ok"])
+        self.assertTrue(server.Handler._issues(h, job)["items"][0]["acked"])
+
+    def test_key_is_stable_across_recomputes(self):
+        server, h = self._handler()
+        job = self._job(blocks=[{"kind": "para", "text": "一、甲", "page": 1},
+                                {"kind": "para", "text": "三、乙", "page": 1}])
+        a = server.Handler._issues(h, job)["items"][0]["key"]
+        b = server.Handler._issues(h, job)["items"][0]["key"]
+        self.assertEqual(a, b)
+
+    def test_old_job_falls_back_to_base_paragraphs(self):
+        """老任务没有 blocks.json：仍要报出来，只是没有块坐标（前端退回按原文找）。"""
+        server, h = self._handler()
+        job = self._job(base_paras=[{"page": 1, "text": "一、甲"},
+                                    {"page": 1, "text": "三、乙"}])
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["counts"]["num"], 1)
+        self.assertEqual(out["items"][0]["blk"], -1)
+
+    def test_frontend_renders_and_jumps_num_items(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("数字编号", html)                    # 表头/胶囊要说这一类
+        self.assertIn("(it.tag || \"数字编号\")", html)
+        self.assertIn("ii.num", html)                      # 与低置信分开着色
+        self.assertIn("function selectInField", html)
+        # 表格里那一格要落到 data-k，正文段落落到 data-i
+        self.assertIn("textarea.edc[data-k=", html)
+        self.assertIn("textarea.edp[data-i=", html)
+
+
+class TestAuditNumSection(unittest.TestCase):
+    """自检报告里的数字与编号，必须和界面同一口径（同一份 numcheck）。"""
+
+    def test_report_and_summary_carry_num_issues(self):
+        import json
+        import audit
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "a.docx")
+        doc = docx.Document()
+        doc.add_paragraph("一、总体要求")
+        doc.add_paragraph("三、主要任务")
+        doc.add_paragraph("合同金额：人民币叁万圆整（小写 3000 元）")
+        t = doc.add_table(rows=1, cols=2)
+        t.rows[0].cells[0].text = "合计"
+        t.rows[0].cells[1].text = "１２３４元"
+        doc.save(p)
+        aj = os.path.join(d, "a.json")
+        with open(aj, "w", encoding="utf-8") as f:
+            json.dump({"lines": [], "pages": 1}, f)
+        rep = os.path.join(d, "a_audit.md")
+        sj = os.path.join(d, "a_sum.json")
+        rc = audit.main([p, "--audit-json", aj, "--no-security-scan",
+                         "--report", rep, "--summary-json", sj])
+        self.assertEqual(rc, 1)                      # 有疑点就得让人看见
+        with open(rep, encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("数字与编号需核对", md)
+        self.assertIn("跳号", md)
+        self.assertIn("30,000", md)                  # 大小写对不上，两个数都摊出来
+        with open(sj, encoding="utf-8") as f:
+            s = json.load(f)
+        self.assertEqual(len(s["num_issues"]), 3)    # 跳号 + 金额 + 全角
+        self.assertTrue(s["issues"])
 
 
 if __name__ == "__main__":

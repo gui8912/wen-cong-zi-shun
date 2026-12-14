@@ -7,7 +7,7 @@
   1. 页数 / 段数 / 表数统计
   2. 页眉页码残留（底稿里 drop=True 的文本是否仍出现在 Word 正文）
   3. 孤立短段（正文段 <6 字且不是编号标题）
-  4. 编号重复（一、/（一）/1. 等序号是否异常重复）
+  4. 数字与编号专项（numcheck：序号跳号/重号/体例、金额大小写互校、全角与千分位）
   5. 低置信行（score < 阈值）→ 需复核清单
   6. 段落断行疑点（相邻段落拼接后是否像被截断的半句）
   7. 安全扫描：PDF 隐藏文字层（白字／超小字号／页外／不可见渲染 Tr=3）
@@ -25,6 +25,8 @@ import sys
 from collections import Counter
 
 from docx import Document
+
+import numcheck
 
 
 def _norm(s: str) -> str:
@@ -188,14 +190,28 @@ def main(argv=None):
     if short:
         issues.append(("孤立短段", f"{len(short)} 处: {[s[:20] for s in short[:8]]}"))
 
-    # 3. numbering repetition anomalies
-    nums = []
-    for p in paras:
-        for m in re.findall(r"(?:^|[^\d])([一二三四五六七八九十]+|[0-9]{1,3})[、.．]", p):
-            nums.append(m)
-    dup = [(k, v) for k, v in Counter(nums).items() if v > 2]
-    if dup:
-        issues.append(("编号疑似重复", f"{dup[:8]}"))
+    # 3. 数字与编号专项：序号跳号/重号/体例变了、金额大小写互校、全角数字与千分位。
+    #    与工作台的疑点清单共用 scripts/numcheck.py——报告说 3 处、界面说 5 处，
+    #    人只会两个都不信。这里 docx 段落没有页号，条目只说原句不写页码。
+    nblocks = [{"blk": i, "page": 0, "where": "para", "text": t}
+               for i, t in enumerate(paras)]
+    for r, t in enumerate(doc.tables):
+        for ri, row in enumerate(t.rows):
+            for ci, cell in enumerate(row.cells):
+                if cell.text.strip():
+                    nblocks.append({"blk": len(paras) + r, "page": 0, "where": "cell",
+                                    "cell": "%d:%d:%d" % (r, ri, ci), "text": cell.text})
+    num_issues = numcheck.check_texts(nblocks)
+    if num_issues:
+        kinds = Counter(x["kind"] for x in num_issues)
+        head = "、".join(f"{numcheck.KIND_LABEL.get(k, k)} {n}"
+                        for k, n in sorted(kinds.items(), key=lambda kv: -kv[1]))
+        body = "\n".join("- " + (x.get("why") or "") for x in num_issues[:30])
+        if len(num_issues) > 30:
+            body += f"\n- …共 {len(num_issues)} 处，仅列前 30"
+        issues.append(("数字与编号需核对",
+                       f"{len(num_issues)} 处（{head}），这类错字形上看不出来，\n"
+                       f"只能对着原件逐位比：\n\n{body}"))
 
     # 4. low-confidence lines —— 同时把低置信"向上传播"到文档级结论：
     #    只要有一页存在未解决的低置信行，报告首屏就要显式点名那一页，
@@ -343,6 +359,8 @@ def main(argv=None):
                                "by_page": low_by_page},
             "decorative_kinds": deco_kinds,
             "issues": [{"title": t, "detail": str(d)} for t, d in issues],
+            # 数字与编号：界面清单与报告同口径，这份也一并给出去，方便下游只看数
+            "num_issues": num_issues[:100],
             "hidden": hidden,
             "decorative": deco,
             "injections": [{"pattern": n, "text": t} for n, t in injections],
@@ -353,7 +371,7 @@ def main(argv=None):
     sec = ("security=off" if args.no_security_scan
            else f"hidden={len(hidden)} injection={len(injections)}")
     print(f"pages={page_count} paras={len(paras)} tables={table_count} headings={headings} "
-          f"dropped_lines={len(dropped)} issues={len(issues)} {sec}")
+          f"dropped_lines={len(dropped)} num={len(num_issues)} issues={len(issues)} {sec}")
     return 1 if (issues or hidden or injections) else 0
 
 
