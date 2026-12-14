@@ -8,13 +8,24 @@
 
 **全程本地。** OCR、表格结构识别、版面分析都在本机跑，PDF 不出网。
 
-工作台只用 Python 标准库，不装 fastapi/flask，离线可用，双击即启动。
+工作台的 HTTP 层只用 Python 标准库，不装 fastapi/flask，离线可用，双击即启动。
 
 > 名字取自成语「文从字顺」——文字顺从字理，读起来通顺。这正是本项目的验收标准：
 > 段落不因折行被切断、表格还原成真正的表、页眉页码不混进正文。与「澄然一新」（影像）、
 > 「课理成章」（语音）凑成 图 / 文 / 音 三件套。
 
 ---
+
+## 1.4.0 粘贴即入队 + Markdown 输出（2026-12-14）
+
+照着白描网页版的习惯补两个入口，其余仍是本项目的强项（强制 OCR + 自检 + 逐页对照）：
+
+| 改动 | 实现要点 |
+|---|---|
+| **Ctrl+V 直接入队** | 在页面任意处粘贴：PDF 各自成一个任务；截图/图片合成一个多页 PDF 一个任务（一组截图就是同一份材料的分页）。粘贴即开跑，不必再点"开始转换"；拖入单个 PDF 仍先填参数 |
+| **Markdown 输出** | 新增 `--format md`，与 Word 共用同一份块列表（标题层级、块顺序、表格列完全一致）：标题 `#`~`####`、GFM 表格（首行表头、`\|` 转义、换行转 `<br>`）、插图相对路径。默认仍是 Word |
+| **一遍 OCR 出两格式** | `--also-docx` 让 md 任务顺手写一份 docx：自检脚本按 docx 结构比对，不为审计再跑一次识别。工作台里 Word 标注"自检底稿" |
+| **任务串行队列** | 粘贴一批文件时不再同时起 N 个 OCR 进程（普通笔记本会卡死），默认单 worker 排队；`PDF2WORD_WORKERS` 可调大 |
 
 ## 1.3.3 发布前体检（2026-12-14）
 
@@ -128,10 +139,17 @@ python app\server.py --port 9800 --open
 界面三个页签，外加一个常驻日志抽屉：
 
 - **自检结果**：页数 / 正文段 / 表格 / 标题数、页眉残留、孤立短段、编号重复、低置信行
-- **成稿预览**：把 docx 里真实的段落与表格回读出来看，不用先下载再打开
+- **成稿预览**：把 docx 里真实的段落与表格回读出来看，不用先下载再打开；输出选 Markdown 时此页签改为 **Markdown**，直接显示 `.md` 原文并可一键复制
 - **逐页对照**：原页 PNG + **识别框叠加**（红＝被丢弃的页眉页码、黄＝低置信、绿＝表格、蓝＝正文），可勾"只看异常"
 - **运行日志**（底部常驻，可折叠）：逐页进度、重试与否决、缓存命中。自动跟随最新一行，
   手动往上翻时不会被拽回底部；日志随任务落盘，重启服务后历史任务仍能看到最近 200 行
+
+两种投喂方式：
+
+- **拖入 / 点击选择**：单个 PDF 只填入待转换区，先调参数再点"开始转换"
+- **Ctrl+V 粘贴**：PDF 各自成任务、截图合成一个多页 PDF 成任务，粘贴完直接开跑（白描那套习惯）
+
+任务排队执行（默认单 worker），粘贴一批不会把机器拖死。
 
 每个任务独占 `work/<任务id>/`，中间文件不再散落在工作目录，界面上只暴露成稿与两份报告。
 任务历史写在 `work/<id>/job.json`，重启服务后列表还在，可"按新参数重跑"（带上页级缓存）或"打开所在文件夹"。
@@ -139,14 +157,20 @@ python app\server.py --port 9800 --open
 ## 命令行
 
 ```bat
-rem 转换（快档唯一入口）
+rem 转换（默认 Word；要 Markdown 就换 --format md）
 python scripts\pdf_to_word.py "输入.pdf" -o "输出.docx" --audit-json "底稿.json" --debug
+
+rem Markdown 交付（同一遍 OCR 顺手写一份 docx 供自检）
+python scripts\pdf_to_word.py "输入.pdf" -o "输出.md" --format md --also-docx "输出.docx" --audit-json "底稿.json"
 
 rem 交付前自检
 python scripts\audit.py "输出.docx" --audit-json "底稿.json" --report "自检报告.md"
 
 rem 复杂页逐行复核（表格 / 双栏 / 低置信页必做）
 python scripts\verify_lines.py "输入.pdf" --audit-json "底稿.json" -o "存疑清单.md" --pages 2,5
+
+rem 粘贴截图走的是这条：多张图合成一个 PDF（每张一页，尺寸按 300DPI 还原像素）
+python scripts\img_to_pdf.py "粘贴.pdf" shot1.png shot2.png
 ```
 
 ## 参数
@@ -161,6 +185,8 @@ python scripts\verify_lines.py "输入.pdf" --audit-json "底稿.json" -o "存�
 | `--cache-dir DIR` | 页级缓存目录（每个任务请单独给一个目录，缓存键按页码而非文件） |
 | `--models-dir DIR` | 指定 PP-OCRv6 medium 权重目录；不指定则由 RapidOCR 自动准备 |
 | `--fast-ocr` | 换 small 模型求快，精度下降，不推荐 |
+| `--format {docx,md}` | 输出格式，默认 `docx`；`md` 为 GitHub 风格 Markdown（与 Word 同一套块顺序/标题层级/表格列） |
+| `--also-docx PATH` | 配合 `--format md`：同一遍 OCR 额外写一份 docx（工作台拿它做自检载体） |
 | `--audit-json PATH` | 底稿导出（每行文本 / 置信度 / 坐标 / 是否丢弃），校验与叠加层都靠它 |
 
 已移除参数：`--use-text-layer`、`--min-text`。旧命令里还带着会直接报错——这是故意的。
@@ -169,7 +195,9 @@ python scripts\verify_lines.py "输入.pdf" --audit-json "底稿.json" -o "存�
 
 ```
 work/<任务id>/
-├── out.docx          成稿
+├── out.docx          成稿（--format md 时作为自检底稿保留）
+├── out.md            Markdown 成稿（--format md 时才有）
+├── figures/          复杂图形截图（有流程图/示意图时）
 ├── 自检报告.md        自检结论 + 安全扫描
 ├── 存疑清单.md        逐行复核的差异行 / 低置信行 / 漏识行
 └── base.json         底稿（坐标 + 置信度 + 丢弃标记）
@@ -215,7 +243,7 @@ work/<任务id>/
 python tests\test_rules.py
 ```
 
-15 条规则级断言（不跑 OCR）：4 个修复点、跨页断行两处边界、定稿版式、模型目录解析、结果级缓存签名敏感性、哨兵碰撞、版心边界键、服务台页数探测兜底。改版式或断行规则后先跑它。
+21 条规则级断言（不跑 OCR）：4 个修复点、跨页断行两处边界、定稿版式、Markdown 标题/表格转义/插图路径/默认格式、截图合成页数与尺寸、坏图不致命、模型目录解析、结果级缓存签名敏感性与格式区分、哨兵碰撞、版心边界键、服务台页数探测兜底。改版式、断行或输出格式后先跑它。
 
 ## 借鉴与许可（保留声明，勿删）
 

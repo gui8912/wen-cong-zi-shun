@@ -129,7 +129,7 @@
   .det-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px}
   .det-head h2{margin:0;font-size:17px;font-weight:600;word-break:break-all}
   .det-head .m{color:var(--dim2);font-size:12.5px;margin-top:3px}
-  .back{margin-top:2px}
+  .back{margin-top:2px;white-space:nowrap;flex:none}
 
   .prog{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
   .prog .top{display:flex;align-items:baseline;gap:10px;margin-bottom:9px}
@@ -207,6 +207,16 @@
   .doc table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;font-family:"Microsoft YaHei",sans-serif}
   .doc td,.doc th{border:1px solid #999;padding:5px 8px;text-indent:0}
   .doc .tw{overflow:auto}
+  .mdview{
+    background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:18px 20px;
+    max-height:520px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-word;
+    font:13px/1.75 "Cascadia Mono",Consolas,"Courier New",monospace;
+  }
+  .pasterow{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:11.5px;color:var(--dim2)}
+  .kbd{
+    display:inline-block;padding:0 5px;border:1px solid #35414f;border-bottom-width:2px;
+    border-radius:4px;background:#1a212b;color:#aab6c6;font:11px/16px "Cascadia Mono",Consolas,monospace;
+  }
 
   .pv{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:14px}
   .pv .full{background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:10px;text-align:center}
@@ -268,10 +278,12 @@
           <path d="M12 16V4m0 0L8 8m4-4 4 4" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" stroke-linecap="round"/>
         </svg>
-        <div class="t">拖入 PDF，或点击选择</div>
+        <div class="t">拖入 PDF / 图片，或点击选择</div>
         <div class="s">扫描件 / 图文 / 带问题文字层都可以</div>
       </div>
-      <input type="file" id="file" accept="application/pdf,.pdf" hidden>
+      <div class="pasterow"><span class="kbd">Ctrl</span><span>+</span><span class="kbd">V</span>
+        <span>粘贴 PDF 或截图，直接入队</span></div>
+      <input type="file" id="file" accept="application/pdf,.pdf,image/png,image/jpeg,image/bmp,image/webp,image/gif" multiple hidden>
       <div class="file" id="fileBox">
         <div class="nm" id="fileName"></div>
         <div class="meta" id="fileMeta"></div>
@@ -280,6 +292,12 @@
 
     <div class="card">
       <h3>2 · 转换参数</h3>
+      <label class="row"><span>输出格式</span>
+        <select id="format">
+          <option value="docx" selected>Word .docx（定稿版式）</option>
+          <option value="md">Markdown .md</option>
+        </select>
+      </label>
       <label class="row"><span>渲染 DPI</span>
         <select id="dpi">
           <option value="300" selected>300（标准）</option>
@@ -341,7 +359,7 @@ const $ = (s) => document.querySelector(s);
 const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
-const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, logs: [] };
+const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, mdText: null, logs: [] };
 
 function toast(msg, bad) {
   const t = $("#toast"); t.textContent = msg; t.className = "toast on" + (bad ? " bad" : "");
@@ -372,8 +390,91 @@ function bindDrop() {
   dz.onclick = () => fi.click();
   ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("hover"); }));
   ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("hover"); }));
-  dz.addEventListener("drop", (e) => { const f = e.dataTransfer.files[0]; if (f) upload(f); });
-  fi.onchange = () => { if (fi.files[0]) upload(fi.files[0]); };
+  dz.addEventListener("drop", (e) => { handleFiles(e.dataTransfer.files, false); });
+  fi.onchange = () => { handleFiles(fi.files, false); fi.value = ""; };
+}
+
+/* 粘贴：白描那套习惯——Ctrl+V 直接进任务队列，不再点"开始转换"。
+   单个 PDF 拖入仍走"先填参数再开始"，两种入口语义不同但各自符合直觉。 */
+function bindPaste() {
+  document.addEventListener("paste", async (e) => {
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    const files = Array.from((e.clipboardData && e.clipboardData.files) || []);
+    if (!files.length) return;
+    e.preventDefault();
+    await handleFiles(files, true);
+  });
+}
+
+const isPdf = (f) => /\.pdf$/i.test(f.name || "") || f.type === "application/pdf";
+const isImg = (f) => /^image\//i.test(f.type || "") || /\.(png|jpe?g|bmp|webp|gif)$/i.test(f.name || "");
+
+function currentOpts() {
+  return {
+    format: $("#format").value,
+    dpi: +$("#dpi").value,
+    table_mode: $("#tableMode").value,
+    table_pages: $("#tablePages").value.trim(),
+    borderless: $("#borderless").checked,
+    fast_ocr: $("#fastOcr").checked,
+    retry: $("#retry").checked,
+    verify: $("#verify").value,
+  };
+}
+
+async function handleFiles(list, instant) {
+  const files = Array.from(list || []);
+  if (!files.length) return;
+  const pdfs = files.filter(isPdf), imgs = files.filter(isImg);
+  if (!pdfs.length && !imgs.length) return toast("只接受 PDF 或图片", true);
+  // 单个 PDF + 非粘贴：只填入待转换区，让用户先调参数（保留原有可控性）
+  if (!instant && pdfs.length === 1 && !imgs.length) return upload(pdfs[0]);
+  const made = [];
+  try {
+    if (imgs.length) made.push(await submitImages(imgs));
+    for (const f of pdfs) made.push(await submitPdf(f));
+  } catch (e) {
+    toast(e.message, true);
+  }
+  if (made.length) {
+    await loadJobs();
+    openJob(made[made.length - 1].id);
+    toast("已加入 " + made.length + " 个任务");
+  }
+}
+
+async function submitPdf(file) {
+  if (!isPdf(file)) throw new Error("不是 PDF");
+  const r = await fetch("/api/upload?name=" + encodeURIComponent(file.name), {
+    method: "POST", body: file, headers: { "Content-Type": "application/pdf" }
+  });
+  const up = await r.json().catch(() => ({ ok: false, error: "上传失败" }));
+  if (!r.ok || !up.ok) throw new Error(up.error || "上传失败");
+  return createJob({ upload_id: up.upload_id, filename: up.filename });
+}
+
+/* 一组截图 = 同一份材料的分页：合成一个 PDF、一个任务，不是 N 个任务 */
+async function submitImages(list) {
+  const ids = [];
+  for (let i = 0; i < list.length; i++) {
+    const f = list[i];
+    const r = await fetch("/api/upload-image?name=" + encodeURIComponent(f.name || ("paste_" + (i + 1) + ".png")), {
+      method: "POST", body: f
+    });
+    const j = await r.json().catch(() => ({ ok: false, error: "截图上传失败" }));
+    if (!r.ok || !j.ok) throw new Error(j.error || "截图上传失败");
+    ids.push(j.upload_id);
+  }
+  return createJob({ upload_ids: ids });
+}
+
+async function createJob(payload) {
+  const body = Object.assign({ opts: currentOpts() }, payload);
+  const j = await api("/api/jobs", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  return j.job;
 }
 
 async function upload(file) {
@@ -395,30 +496,18 @@ async function upload(file) {
   } catch (e) {
     toast(e.message, true);
   } finally {
-    dz.innerHTML = '<div class="t">拖入 PDF，或点击选择</div><div class="s">扫描件 / 图文 / 带问题文字层都可以</div>';
+    dz.innerHTML = '<div class="t">拖入 PDF / 图片，或点击选择</div><div class="s">扫描件 / 图文 / 带问题文字层都可以</div>';
   }
 }
 
 async function start() {
   if (!S.upload) return;
-  const opts = {
-    dpi: +$("#dpi").value,
-    table_mode: $("#tableMode").value,
-    table_pages: $("#tablePages").value.trim(),
-    borderless: $("#borderless").checked,
-    fast_ocr: $("#fastOcr").checked,
-    retry: $("#retry").checked,
-    verify: $("#verify").value,
-  };
   $("#go").disabled = true; $("#go").textContent = "创建任务…";
   try {
-    const j = await api("/api/jobs", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ upload_id: S.upload.upload_id, filename: S.upload.filename, opts })
-    });
+    const job = await createJob({ upload_id: S.upload.upload_id, filename: S.upload.filename });
     S.upload = null; $("#fileBox").classList.remove("show");
     await loadJobs();
-    openJob(j.job.id);
+    openJob(job.id);
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -456,7 +545,9 @@ function renderJobs() {
     n.innerHTML =
       '<div class="nm">' + esc(j.filename) + "</div>" +
       '<div style="text-align:right"><span class="tag ' + j.status + '">' + (STATUS_TXT[j.status] || j.status) + "</span></div>" +
-      '<div class="sub"><span>' + j.pages + " 页</span><span>·</span><span>" + esc(j.created) + "</span>" +
+      '<div class="sub"><span>' + j.pages + " 页</span><span>·</span>" +
+      (j.format === "md" ? "<span>Markdown</span><span>·</span>" : "") +
+      "<span>" + esc(j.created) + "</span>" +
       (j.elapsed ? "<span>·</span><span>" + j.elapsed + "s</span>" : "") +
       (j.summary && j.summary.audit && j.summary.audit.issues && j.summary.audit.issues.length
         ? '<span>·</span><span style="color:#eab308">' + j.summary.audit.issues.length + " 类疑点</span>" : "") +
@@ -470,7 +561,7 @@ function renderJobs() {
 async function openJob(id) {
   if (S.es) { S.es.close(); S.es = null; }
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
-  S.tab = "overview"; S.page = 1; S.blocks = null; S.logs = [];
+  S.tab = "overview"; S.page = 1; S.blocks = null; S.mdText = null; S.logs = [];
   $("#listView").style.display = "none";
   $("#detailView").style.display = "";
   $("#detailView").innerHTML = '<div class="empty">载入中…</div>';
@@ -532,6 +623,7 @@ function renderDetail() {
       '<button class="btn ghost back" id="backBtn">← 返回</button>' +
       '<div style="min-width:0"><h2>' + esc(j.filename) + '</h2>' +
       '<div class="m">' + j.pages + " 页 · " + esc(j.created) + " · 用时 " + (j.elapsed || 0) + "s" +
+      " · 输出 " + (j.format === "md" ? "Markdown" : "Word") +
       " · DPI " + ((j.opts && j.opts.dpi) || 300) + " · 表格 " + ((j.opts && j.opts.table_mode) || "auto") +
       " · 复核 " + ((j.opts && j.opts.verify) || "auto") + "</div></div>" +
       '<div class="grow"></div>' +
@@ -548,7 +640,9 @@ function renderDetail() {
       esc(j.error || "未知错误") + "</div></div>" : "") +
     kpis +
     '<div class="tabs">' +
-      tab("overview", "自检结果") + tab("docx", "成稿预览") + tab("pages", "逐页对照") +
+      tab("overview", "自检结果") +
+      tab("docx", (j.format === "md" ? "Markdown" : "成稿预览")) +
+      tab("pages", "逐页对照") +
     "</div>" +
     '<div class="panescroll">' +
       '<div class="pane on" id="pane-overview"></div>' +
@@ -616,7 +710,9 @@ function renderOverview() {
   if (v) h += '<div class="hint" style="margin-top:10px">逐行复核：页 ' + esc(v.pages || "全部") + "，存疑 " + v.doubts + " 处。</div>";
 
   h += '<div class="acts">' +
-    (j.has_docx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/docx" download>下载 Word</a>' : "") +
+    (j.has_md ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/md" download>下载 Markdown</a>' : "") +
+    (j.has_docx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/docx" download>' +
+      (j.format === "md" ? "下载 Word（自检底稿）" : "下载 Word") + "</a>" : "") +
     (j.has_report ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/report" download>自检报告</a>' : "") +
     (j.has_doubts ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/doubts" download>存疑清单</a>' : "") +
     '<button class="btn ghost" id="openDir">打开所在文件夹</button>' +
@@ -628,14 +724,9 @@ function renderOverview() {
   if (od) od.onclick = () => api("/api/jobs/" + j.id + "/open", { method: "POST" }).catch((e) => toast(e.message, true));
   const rb = $("#retryBtn");
   if (rb) rb.onclick = async () => {
-    const opts = {
-      dpi: +$("#dpi").value, table_mode: $("#tableMode").value, table_pages: $("#tablePages").value.trim(),
-      borderless: $("#borderless").checked, fast_ocr: $("#fastOcr").checked,
-      retry: $("#retry").checked, verify: $("#verify").value
-    };
     try {
       const r = await api("/api/jobs/" + j.id + "/retry", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ opts })
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ opts: currentOpts() })
       });
       await loadJobs(); openJob(r.job.id);
     } catch (e) { toast(e.message, true); }
@@ -670,8 +761,38 @@ async function switchTab(k, silent) {
   S.tab = k;
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.k === k));
   document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + k));
-  if (k === "docx") await loadDocx();
+  if (k === "docx") { if (S.cur && S.cur.format === "md") await loadMd(); else await loadDocx(); }
   if (k === "pages") loadPages();
+}
+
+/* Markdown 任务直接看原文：它是给下游编辑器/知识库用的，渲染成网页反而看不到
+   表格对齐和标题层级这些真正要检查的东西。 */
+async function loadMd() {
+  const host = $("#pane-docx");
+  if (!host) return;
+  if (S.mdText != null) return paintMd();
+  if (!S.cur.has_md) { host.innerHTML = '<div class="empty">Markdown 尚未生成</div>'; return; }
+  host.innerHTML = '<div class="empty">加载 Markdown…</div>';
+  try {
+    const r = await fetch("/api/jobs/" + S.cur.id + "/md");
+    if (!r.ok) throw new Error("读取失败 HTTP " + r.status);
+    S.mdText = await r.text();
+    paintMd();
+  } catch (e) { host.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
+}
+
+function paintMd() {
+  const host = $("#pane-docx");
+  if (!host) return;
+  host.innerHTML =
+    '<div class="acts" style="margin:0 0 10px"><button class="btn ghost" id="cpMd">复制全文</button>' +
+    '<span class="hint" style="align-self:center">' + S.mdText.length + " 字符 · 标题 " +
+    (S.mdText.match(/^#{1,6} /gm) || []).length + " 个</span></div>" +
+    '<pre class="mdview">' + esc(S.mdText) + "</pre>";
+  const cp = $("#cpMd");
+  if (cp) cp.onclick = () => navigator.clipboard.writeText(S.mdText)
+    .then(() => toast("已复制到剪贴板"))
+    .catch(() => toast("复制失败，请手动选择", true));
 }
 
 async function loadDocx() {
@@ -859,6 +980,7 @@ function paintLive() {
 $("#go").onclick = start;
 $("#refresh").onclick = async () => { await loadJobs(); toast("已刷新"); };
 bindDrop();
+bindPaste();
 health();
 loadJobs();
 setInterval(() => { if (!S.cur) loadJobs(); }, 4000);

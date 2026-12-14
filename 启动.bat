@@ -18,6 +18,9 @@ if not defined PY if exist "%~dp0venv\Scripts\python.exe" set "PY=%~dp0venv\Scri
 if not defined PY if exist "D:\OCR\env\Scripts\python.exe" set "PY=D:\OCR\env\Scripts\python.exe"
 if not defined PY set "PY=python"
 
+rem 本机权重目录（仅当目录真的存在才设）；别的机器不会命中，代码里不留绝对路径
+if not defined PDF2WORD_MODELS_FALLBACK if exist "D:\OCR\models\PP-OCRv6" set "PDF2WORD_MODELS_FALLBACK=D:\OCR\models\PP-OCRv6"
+
 echo WenCongZiShun - local PDF-to-Word workbench
 echo Port %PORT%. Close this window to stop.
 echo.

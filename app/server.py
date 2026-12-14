@@ -20,6 +20,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -64,7 +65,7 @@ def _cache_signature(opts: dict) -> str:
     """参数签名：任何影响转换结果的参数都必须进来，漏一个就会误用旧结果。"""
     keys = ("dpi", "table_mode", "table_pages", "borderless", "retry",
             "fast_ocr", "retry_low_score", "retry_dpi",
-            "verify", "verify_pages", "figures", "figure_min_area")
+            "verify", "verify_pages", "figures", "figure_min_area", "format")
     h = hashlib.sha256()
     for k in keys:
         h.update(f"{k}={opts.get(k)!r}|".encode("utf-8", "replace"))
@@ -77,7 +78,8 @@ def _cache_signature(opts: dict) -> str:
     except Exception:
         pass
     # 模型来源换了也不能命中旧结果
-    h.update(f"models={os.environ.get('PDF2WORD_MODELS_DIR', '')}|".encode())
+    h.update(f"models={os.environ.get('PDF2WORD_MODELS_DIR', '')}"
+             f"|{os.environ.get('PDF2WORD_MODELS_FALLBACK', '')}|".encode())
     return h.hexdigest()[:12]
 
 
@@ -87,7 +89,7 @@ def _engine_models_dir() -> str:
              "PP-OCRv6_rec_medium.onnx", "ppocrv6_dict.txt")
     for c in (os.environ.get("PDF2WORD_MODELS_DIR", ""),
               os.path.join(SCRIPTS, "..", "models", "PP-OCRv6"),
-              r"D:\OCR\models\PP-OCRv6"):
+              os.environ.get("PDF2WORD_MODELS_FALLBACK", "")):
         if c and all(os.path.isfile(os.path.join(c, f)) for f in files):
             return os.path.abspath(c)
     return ""
@@ -133,6 +135,12 @@ for _d in (WORK_DIR, UPLOAD_DIR):
 
 JOBS: dict[str, "Job"] = {}
 JOBS_LOCK = threading.Lock()
+
+# 任务串行队列：OCR 单页就要吃满 CPU/内存，粘贴一批文件时并发跑 N 个进程
+# 会把普通笔记本拖死（16 个任务同时起 16 个 onnxruntime 会话）。默认单 worker，
+# 需要并行时用 PDF2WORD_WORKERS 显式调大。
+JOB_QUEUE: "queue.Queue[Job]" = queue.Queue()
+WORKERS = max(1, min(4, int(os.environ.get("PDF2WORD_WORKERS") or 1)))
 
 
 # --------------------------------------------------------------------------- #
@@ -188,6 +196,20 @@ def _pdf_pages(path: str) -> int:
         return 0
 
 
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif")
+
+
+def _image_upload_path(uid: str) -> str:
+    """按 upload_id 找回一张已上传的图片；id 形状不对就当没有。"""
+    if not re.match(r"^[0-9a-f]{8}$", uid or ""):
+        return ""
+    for ext in IMG_EXTS:
+        p = os.path.join(UPLOAD_DIR, uid + ext)
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
 def _fmt_size(n: int) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
@@ -210,6 +232,7 @@ class Job:
         self.dir = os.path.join(WORK_DIR, jid)
         os.makedirs(self.dir, exist_ok=True)
         self.docx = os.path.join(self.dir, "out.docx")
+        self.md = os.path.join(self.dir, "out.md")
         self.base = os.path.join(self.dir, "base.json")
         self.report = os.path.join(self.dir, "自检报告.md")
         self.doubts = os.path.join(self.dir, "存疑清单.md")
@@ -266,6 +289,8 @@ class Job:
             "opts": self.opts,
             "summary": self.summary,
             "has_docx": os.path.isfile(self.docx),
+            "has_md": os.path.isfile(self.md),
+            "format": (self.opts or {}).get("format") or "docx",
             "has_report": os.path.isfile(self.report),
             "has_doubts": os.path.isfile(self.doubts),
             "created": time.strftime("%Y-%m-%d %H:%M", time.localtime(self.t0)),
@@ -370,10 +395,61 @@ def _verify_pages(base_json: str, limit: int = 12) -> str:
     return ",".join(str(p) for p in pages)
 
 
+# --------------------------------------------------------------------------- #
+# 队列
+# --------------------------------------------------------------------------- #
+def submit(job: "Job"):
+    """入队即算"已列入任务"：状态在列表里就是 queued，前端不必等线程起来。"""
+    _ensure_workers()
+    JOB_QUEUE.put(job)
+
+
+def _worker_loop():
+    while True:
+        job = JOB_QUEUE.get()
+        try:
+            if job.cancel_flag:                 # 排队期间被取消，别再跑
+                job.status, job.stage = "canceled", "已取消"
+                job.emit("status", status="canceled")
+                job.save()
+                continue
+            run_job(job)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            JOB_QUEUE.task_done()
+
+
+def _start_workers():
+    for i in range(WORKERS):
+        threading.Thread(target=_worker_loop, name=f"ocr-worker-{i}", daemon=True).start()
+
+
+_WORKERS_LOCK = threading.Lock()
+_WORKERS_STARTED = False
+
+
+def _ensure_workers():
+    """幂等启动：main() 会调一次，submit() 兜底（直接 import server 的脚本也能跑）。"""
+    global _WORKERS_STARTED
+    if _WORKERS_STARTED:
+        return
+    with _WORKERS_LOCK:
+        if _WORKERS_STARTED:
+            return
+        _WORKERS_STARTED = True
+        _start_workers()
+
+
 def run_job(job: Job):
     o = job.opts
+    fmt = (o.get("format") or "docx").lower()
+    if fmt not in ("docx", "md"):
+        fmt = "docx"
+    out_path = job.md if fmt == "md" else job.docx
     try:
         job.status = "running"
+        job.set_stage("准备中", job.progress)
         job.save()
         job.emit("status", status="running")
 
@@ -384,10 +460,11 @@ def run_job(job: Job):
         sig = _cache_signature(o)
         ck = f"{fh}-{sig}"
         cdir = os.path.join(RESULT_CACHE, ck)
-        cache_files = ("out.docx", "base.json", "自检报告.md",
+        cache_files = ("out.docx", "out.md", "base.json", "自检报告.md",
                        "audit_summary.json", "存疑清单.md", "verify_summary.json")
-        hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n))
-                               for n in cache_files[:3])  # 核心三件齐全才算命中
+        # 核心件：交付件 + 底稿。md 任务的 docx 是自检载体，也必须齐。
+        core = ("out.md", "out.docx", "base.json") if fmt == "md" else ("out.docx", "base.json")
+        hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n)) for n in core)
         if hit:
             job.log(f"缓存命中 {ck[:12]}…：同内容同参数，直接复用成稿")
             os.makedirs(cdir, exist_ok=True)
@@ -407,10 +484,15 @@ def run_job(job: Job):
 
         # ---- 1. 转换（强制 OCR） ------------------------------------- #
         cmd = [_py(), os.path.join(SCRIPTS, "pdf_to_word.py"), job.pdf_path,
-               "-o", job.docx, "--audit-json", job.base,
+               "-o", out_path, "--audit-json", job.base,
+               "--format", fmt,
                "--dpi", str(int(o.get("dpi") or 300)),
                "--table-mode", o.get("table_mode") or "auto",
                "--cache-dir", os.path.join(job.dir, "cache")]
+        if fmt == "md":
+            # md 任务同时留一份 docx：自检脚本按 docx 结构逐块比对，
+            # 同一遍 OCR 出两个文件，不为审计再跑一次识别。
+            cmd += ["--also-docx", job.docx]
         if o.get("retry", True):
             cmd += ["--retry-low-score", "0.90", "--retry-dpi", "400"]
         else:
@@ -429,7 +511,7 @@ def run_job(job: Job):
             job.emit("status", status="canceled")
             job.save()
             return
-        if rc != 0 or not os.path.isfile(job.docx):
+        if rc != 0 or not os.path.isfile(out_path):
             raise RuntimeError(f"转换失败（退出码 {rc}），详见运行日志")
 
         # ---- 2. 交付前自检 ------------------------------------------- #
@@ -594,18 +676,21 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 cur = qs.get("from", [self.headers.get("Last-Event-ID") or "0"])[0]
                 return self._sse(JOBS.get(m.group(1)), int(cur or 0))
-            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(docx|report|doubts|log)$", path)
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(docx|md|report|doubts|log)$", path)
             if m:
                 job = JOBS.get(m.group(1))
                 if not job:
                     return self._err("任务不存在", 404)
                 kind = m.group(2)
+                stem = os.path.splitext(job.filename)[0]
                 if kind == "docx":
-                    return self._file(job.docx, os.path.splitext(job.filename)[0] + ".docx")
+                    return self._file(job.docx, stem + ".docx")
+                if kind == "md":
+                    return self._file(job.md, stem + ".md")
                 if kind == "report":
-                    return self._file(job.report, os.path.splitext(job.filename)[0] + "_自检报告.md")
+                    return self._file(job.report, stem + "_自检报告.md")
                 if kind == "doubts":
-                    return self._file(job.doubts, os.path.splitext(job.filename)[0] + "_存疑清单.md")
+                    return self._file(job.doubts, stem + "_存疑清单.md")
                 return self._json({"ok": True, "logs": job.logs[-2000:]})
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/page/(\d+)$", path)
             if m:
@@ -630,25 +715,49 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/upload":
                 return self._upload(qs)
+            if path == "/api/upload-image":
+                return self._upload_image(qs)
             if path == "/api/jobs":
                 body = _read_json(self)
+                img_ids = [str(x) for x in (body.get("upload_ids") or [])]
                 upload_id = body.get("upload_id") or ""
-                src = os.path.join(UPLOAD_DIR, f"{upload_id}.pdf")
-                if not re.match(r"^[0-9a-f]{8}$", upload_id) or not os.path.isfile(src):
-                    return self._err("上传文件已失效，请重新上传", 400)
-                name = _safe_name(body.get("filename") or "input.pdf")
                 jid = uuid.uuid4().hex[:8]
                 jdir = os.path.join(WORK_DIR, jid)
                 os.makedirs(jdir, exist_ok=True)
-                dst = os.path.join(jdir, name)
-                os.replace(src, dst)
                 opts = dict(body.get("opts") or {})
+                if img_ids:
+                    # 粘贴的一组截图 = 同一份材料的分页，合成一个 PDF 一个任务
+                    imgs = [_image_upload_path(u) for u in img_ids]
+                    if not imgs or any(not p for p in imgs):
+                        return self._err("截图已失效，请重新粘贴", 400)
+                    name = _safe_name(body.get("filename")
+                                      or f"粘贴截图_{time.strftime('%m%d_%H%M')}.pdf")
+                    dst = os.path.join(jdir, name)
+                    r = subprocess.run(
+                        [_py(), os.path.join(SCRIPTS, "img_to_pdf.py"), dst] + imgs,
+                        capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=600, env=_child_env())
+                    for p in imgs:
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+                    if r.returncode != 0 or not os.path.isfile(dst):
+                        return self._err("截图合成 PDF 失败：" +
+                                         ((r.stdout or "") + (r.stderr or "")).strip()[-300:], 500)
+                else:
+                    src = os.path.join(UPLOAD_DIR, f"{upload_id}.pdf")
+                    if not re.match(r"^[0-9a-f]{8}$", upload_id) or not os.path.isfile(src):
+                        return self._err("上传文件已失效，请重新上传", 400)
+                    name = _safe_name(body.get("filename") or "input.pdf")
+                    dst = os.path.join(jdir, name)
+                    os.replace(src, dst)
                 opts["pages_total"] = _pdf_pages(dst)
                 job = Job(jid, name, dst, opts)
                 with JOBS_LOCK:
                     JOBS[jid] = job
                 job.save()
-                threading.Thread(target=run_job, args=(job,), daemon=True).start()
+                submit(job)
                 return self._json({"ok": True, "job": job.snapshot()})
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/(cancel|open|retry)$", path)
             if m:
@@ -660,7 +769,10 @@ class Handler(BaseHTTPRequestHandler):
                     job.cancel()
                     return self._json({"ok": True})
                 if act == "open":
-                    target = job.docx if os.path.isfile(job.docx) else job.dir
+                    target = job.md if ((job.opts or {}).get("format") == "md"
+                                        and os.path.isfile(job.md)) else job.docx
+                    if not os.path.isfile(target):
+                        target = job.dir
                     if IS_WIN:
                         subprocess.Popen(["explorer", "/select," + target]
                                          if os.path.isfile(target) else ["explorer", target])
@@ -686,7 +798,7 @@ class Handler(BaseHTTPRequestHandler):
                     with JOBS_LOCK:
                         JOBS[jid] = nj
                     nj.save()
-                    threading.Thread(target=run_job, args=(nj,), daemon=True).start()
+                    submit(nj)
                     return self._json({"ok": True, "job": nj.snapshot()})
             return self._err("未找到", 404)
         except BrokenPipeError:
@@ -694,6 +806,41 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             traceback.print_exc()
             return self._err(f"服务端错误: {e}", 500)
+
+    # -- 图片上传（Ctrl+V 粘贴截图） ---------------------------------- #
+    _IMG_MAGIC = (
+        (b"\x89PNG\r\n\x1a\n", ".png"),
+        (b"\xff\xd8\xff", ".jpg"),
+        (b"BM", ".bmp"),
+        (b"GIF87a", ".gif"), (b"GIF89a", ".gif"),
+        (b"RIFF", ".webp"),          # 再看第 8-12 字节是否 WEBP
+    )
+
+    def _upload_image(self, qs):
+        total = int(self.headers.get("Content-Length") or 0)
+        if total <= 0:
+            return self._err("空图片", 400)
+        if total > 60 * 1024 * 1024:
+            return self._err("单张图片过大（上限 60MB）", 413)
+        raw = self.rfile.read(total)
+        if len(raw) != total:
+            return self._err("上传中断", 400)
+        # 按文件头定扩展名：浏览器给的 name 只作展示，不能决定落盘类型
+        ext = ""
+        for magic, e in self._IMG_MAGIC:
+            if raw.startswith(magic):
+                ext = e
+                break
+        if ext == ".webp" and raw[8:12] != b"WEBP":
+            ext = ""
+        if not ext:
+            return self._err("不是可识别的图片（支持 PNG/JPG/BMP/GIF/WEBP）", 400)
+        uid = uuid.uuid4().hex[:8]
+        with open(os.path.join(UPLOAD_DIR, uid + ext), "wb") as f:
+            f.write(raw)
+        name = os.path.basename(qs.get("name", ["paste" + ext])[0]) or ("paste" + ext)
+        self._json({"ok": True, "upload_id": uid, "filename": name,
+                    "size": _fmt_size(total)})
 
     # -- 上传 -------------------------------------------------------- #
     def _upload(self, qs):
@@ -889,6 +1036,7 @@ def main():
     args = ap.parse_args()
 
     _load_existing()
+    _ensure_workers()
     if not os.path.isfile(os.path.join(WEB_DIR, "index.html")):
         print("ERROR: 缺少 web/index.html")
         return 2

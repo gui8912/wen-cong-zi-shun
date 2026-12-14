@@ -21,8 +21,12 @@ Pipeline
 Usage
 -----
   python pdf_to_word.py INPUT.pdf -o OUTPUT.docx [options]
+  python pdf_to_word.py INPUT.pdf -o OUTPUT.md --format md
   python pdf_to_word.py INPUT.pdf -o OUTPUT.docx --no-borderless --debug
   python pdf_to_word.py INPUT.pdf -o OUTPUT.docx --table-mode full --debug
+
+Output is Word (.docx) by default; ``--format md`` writes GitHub-flavoured
+Markdown with the same block order, heading levels and table schema.
 
 Models run locally; PPOCRV6 medium weights come from --models-dir,
 PDF2WORD_MODELS_DIR, models/PP-OCRv6, or RapidOCR's own weights (first run
@@ -75,6 +79,7 @@ except Exception:
 # 版式与断行是核心交付口径，不是可选能力：缺模块必须当场报错，绝不静默
 # 退回旧样式/旧判据（用户拿到的成稿会不合规且毫无提示）。其余四个是可选增强。
 import docx_style
+import md_out
 import para_rules
 
 
@@ -184,7 +189,8 @@ CANON_DPI = 300
 # ----------------------------------------------------------------------------- OCR engine
 # 作者本机的模型目录只是"优先候选"之一，绝不是运行前提。别的机器上由
 # RapidOCR 用自己的 PPOCRV6 medium 权重（首次自动准备），或由 --models-dir 指定。
-PPV6_DIR = r"D:\OCR\models\PP-OCRv6"
+# 本机候选目录由环境变量给出，代码里不留任何一台机器的绝对路径。
+PPV6_DIR = os.environ.get("PDF2WORD_MODELS_FALLBACK", "")
 _PPV6_FILES = ("PP-OCRv6_det_medium.onnx", "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
                "PP-OCRv6_rec_medium.onnx", "ppocrv6_dict.txt")
 
@@ -1566,6 +1572,19 @@ def write_docx(blocks: List[Block], out_path: str) -> None:
     doc.save(out_path)
 
 
+# ----------------------------------------------------------------------------- output dispatch
+def write_output(blocks: List[Block], out_path: str, fmt: str = "docx") -> None:
+    """唯一出口：同一份 Block 列表按格式分派，调用方不各写一套。
+
+    docx 是默认交付格式（定稿版式见 docx_style.py）；md 供继续编辑/入库，
+    结构与 docx 完全一致（标题层级、块顺序、表格列）。
+    """
+    if fmt == "md":
+        md_out.write_markdown(blocks, out_path)
+    else:
+        write_docx(blocks, out_path)
+
+
 # ----------------------------------------------------------------------------- main
 def main(argv=None):
     # 行缓冲：web 工作台要实时读进度，管道默认的块缓冲会把日志憋到进程结束
@@ -1573,9 +1592,14 @@ def main(argv=None):
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
         pass
-    ap = argparse.ArgumentParser(description="Local-only PDF -> Word (OCR + table restoration)")
+    ap = argparse.ArgumentParser(description="Local-only PDF -> Word/Markdown (OCR + table restoration)")
     ap.add_argument("pdf", help="input PDF path")
-    ap.add_argument("-o", "--output", help="output .docx path")
+    ap.add_argument("-o", "--output", help="output path (.docx by default, .md with --format md)")
+    ap.add_argument("--format", choices=["docx", "md"], default="docx",
+                    help="output format: docx (default) or md (GitHub-flavoured Markdown)")
+    ap.add_argument("--also-docx", default="",
+                    help="with --format md, additionally write a .docx here "
+                         "(one OCR pass, two outputs; used by the workbench as the audit carrier)")
     ap.add_argument("--dpi", type=int, default=300)
     ap.add_argument("--fast-ocr", action="store_true",
                     help="use built-in small OCR models instead of PP-OCRv6 medium (faster, less accurate)")
@@ -1609,7 +1633,7 @@ def main(argv=None):
     if not os.path.isfile(pdf):
         print(f"ERROR: not found: {pdf}")
         return 2
-    out = args.output or os.path.splitext(pdf)[0] + ".docx"
+    out = args.output or os.path.splitext(pdf)[0] + (".md" if args.format == "md" else ".docx")
     out = os.path.abspath(out)
     os.makedirs(os.path.dirname(out), exist_ok=True)
 
@@ -1774,6 +1798,7 @@ def main(argv=None):
         import json
         audit = {
             "pdf": pdf, "dpi": CANON_DPI, "render_dpi": args.dpi,
+            "format": args.format,
             "engine": "PP-OCRv6-medium" if not args.fast_ocr else "small",
             "pages": total, "cache_hits": hit,
             "lines": [
@@ -1800,9 +1825,17 @@ def main(argv=None):
         if args.debug:
             print(f"[audit] 底稿 -> {ap_path} ({len(audit['lines'])} lines)")
 
-    write_docx(blocks, out)
+    write_output(blocks, out, args.format)
+    # md 交付时同一遍 OCR 顺手写一份 docx：自检脚本按 docx 结构比对，
+    # 再跑一次转换只为审计等于把 OCR 成本翻倍。
+    if args.also_docx:
+        also = os.path.abspath(args.also_docx)
+        if also != out:
+            os.makedirs(os.path.dirname(also) or ".", exist_ok=True)
+            write_docx(blocks, also)
+            print(f"OK(docx) -> {also}")
     print(f"OK -> {out}")
-    print(f"pages={total} paragraphs={len(paras)} tables={len(all_tables)} "
+    print(f"format={args.format} pages={total} paragraphs={len(paras)} tables={len(all_tables)} "
           f"figures={len(all_figures)} "
           f"lines_dropped={sum(1 for l in all_lines if l.drop)} "
           f"headings={graded} merged_tables={merged_tables} cache_hits={hit} "

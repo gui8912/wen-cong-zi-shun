@@ -57,8 +57,11 @@ D:\OCR\env\Scripts\python.exe        Python 3.12
 app\start.cmd                 双击即可，默认 http://127.0.0.1:9800/
 ```
 
-- 页面：拖入 PDF → 选参数 → 看进度 → 看自检 → 下载 Word。三个页签（**自检结果 / 成稿预览 / 逐页对照**）+ 底部**常驻运行日志抽屉**（可折叠、自动滚动、翻看时不被打断；日志随 job.json 落盘，重启后历史任务仍能看到最近 200 行）。
-- 端口 9800（与 ego 的 9500 错开）。服务是 `app/server.py`，**纯 Python 标准库**，不装 fastapi/flask，离线可用。
+- 页面：拖入 PDF / 图片，或 **Ctrl+V 直接粘贴** → 选参数 → 看进度 → 看自检 → 下载成稿。三个页签（**自检结果 / 成稿预览（选 Markdown 时为 .md 原文） / 逐页对照**）+ 底部**常驻运行日志抽屉**（可折叠、自动滚动、翻看时不被打断；日志随 job.json 落盘，重启后历史任务仍能看到最近 200 行）。
+- **两种投喂方式**：拖入单个 PDF = 先填参数再点"开始转换"；**Ctrl+V 粘贴 = 直接入队开跑**（PDF 各自成任务；多张截图合成一个多页 PDF 成一个任务）。
+- **输出格式**：`Word .docx`（默认，定稿版式）或 `Markdown .md`（与 Word 同一套块顺序/标题层级/表格列）。选 Markdown 时同时留一份 docx 作自检载体，界面上标为"下载 Word（自检底稿）"。
+- **任务串行排队**（默认单 worker，`PDF2WORD_WORKERS` 可调）：粘贴一批文件不会同时起多个 OCR 进程把机器拖死；排队中可取消。
+- 端口 9800（与 ego 的 9500 错开）。服务是 `app/server.py`，**HTTP 层纯 Python 标准库**，不装 fastapi/flask，离线可用；但预览/版面叠加/成稿对照要用 `pymupdf`/`python-docx`，所以要用装齐依赖的解释器启动。
 - 每个任务独占 `work/<任务id>/`：`out.docx`、`自检报告.md`、`存疑清单.md`、`base.json`；**中间文件不再散落在工作目录**，界面上只暴露成稿与两份报告。
 - 参数与 CLI 等价（DPI、表格模式、整页表格页、无线表、快 OCR、**低置信页自动重跑**、复核 auto/all/off）；`复核 auto` = 只挑低置信页 + 含表页，别再默认全量。
 - **逐页对照**页有"识别框叠加"：丢弃行红框、低置信黄框、表格绿框、正文蓝框，可勾"只看异常"——判错页先看这个，比翻日志快。
@@ -83,6 +86,8 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\pdf_to_word.py" "<输入.pdf>" -o
 脚本内部：每页 300DPI 渲染 → PP-OCRv6 **medium** 逐页 OCR（**不读文字层**）→ 有线表投影检测 + rapid_table 还原 → **无线表几何重建**（gap/列对齐判据 + 多候选网格打分）→ **竖分隔线切栏**（无竖线时自动降级到 **XY-Cut 空白切栏**）→ 去页眉页码（**大字号标题改为顶置保留**）→ 行聚段（水平交集 + 行距双指标）→ **标题分级（H1–H4，进 Word 大纲）** → **跨页表合并** → 按 (页, 栏, 顶置, y) 排序 → python-docx 出 Word。同时把每行文本/置信度/坐标/是否丢弃落到底稿 JSON，供校验用。
 
 可选参数：
+- `--format {docx,md}`：输出格式，默认 `docx`。`md` 写 GitHub 风格 Markdown（标题 `#`~`####`、GFM 表格、插图相对路径），块顺序与 Word 完全一致
+- `--also-docx <路径>`：配合 `--format md`，同一遍 OCR 额外写一份 docx（自检脚本按 docx 结构比对，不必再跑一次识别）
 - `--table-pages 1,3-5`：指定页整页当表格（无线表漏检时用；**2 列无线表必须用它**，自动检测只认 ≥3 列）
 - `--table-mode {auto,full,none}`：表格模式，默认 auto
 - `--no-borderless`：关闭无线表自动重建（怀疑误判时用）
@@ -276,11 +281,13 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/figure_detect.py`：复杂图形（流程图/示意图）检测——矢量绘图簇 + 嵌入图，原样截图插入 Word 对应位置；含"误判表格回退"与"公章不截图"两道保护
 - `scripts/stamp_rescue.py`：章压字局部提 DPI 重认接口（默认关闭）
 - `scripts/docx_style.py`：定稿版式口径（A4/四号宋体/固定 21 磅/标题三级/表内小四），生成即合规
+- `scripts/md_out.py`：Markdown 出口（与 Word 共用同一份 Block 列表：标题层级、GFM 表格转义、插图相对路径）
+- `scripts/img_to_pdf.py`：粘贴的多张截图合成一个多页 PDF（每页尺寸按 300DPI 还原原始像素，不缩放）
 - `scripts/para_rules.py`：断行重排判据（禁行首标点、标题/落款保护、强弱终止标点、西文边界、跨页续段、不可见字符与中文夹空格清理）
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核
-- `tests/test_rules.py`：可复现的规则级回归（15 条断言，不跑 OCR）；改版式或断行规则后先跑 `python tests\test_rules.py`
+- `tests/test_rules.py`：可复现的规则级回归（21 条断言，不跑 OCR）；改版式、断行或输出格式后先跑 `python tests\test_rules.py`
 - `references/workflow.md`：算法、踩坑、借鉴来源与许可证、API 速查、实测结果
 
 高精度档：

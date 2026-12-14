@@ -21,6 +21,7 @@ import numpy as np
 
 import deco_filter
 import docx_style
+import md_out
 import para_rules
 import pdf_to_word as P
 
@@ -131,6 +132,77 @@ class TestDocxStyle(unittest.TestCase):
         os.remove(p)
 
 
+class TestMarkdownOutput(unittest.TestCase):
+    def _blocks(self):
+        return [
+            P.Block(0, "para", "第一章 总则", level=1),
+            P.Block(0, "para", "第一条 为了规范管理，制定本办法。"),
+            P.Block(0, "table", "", rows=[["项目", "值"], ["甲|乙", "第一行\n第二行"]]),
+        ]
+
+    def test_heading_paragraph_table(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "a.md")
+            P.write_output(self._blocks(), out, "md")
+            s = open(out, encoding="utf-8").read()
+        self.assertTrue(s.startswith("# 第一章 总则\n"))
+        self.assertIn("第一条 为了规范管理，制定本办法。", s)
+        self.assertIn("| 项目 | 值 |", s)
+        self.assertIn("| --- | --- |", s)
+        # 单元格里的竖线必须转义，否则列会被截断
+        self.assertIn("甲\\|乙", s)
+        self.assertIn("第一行<br>第二行", s)
+
+    def test_figure_uses_relative_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "figures", "p003_f1.png")
+            os.makedirs(os.path.dirname(img))
+            open(img, "wb").close()
+            out = os.path.join(td, "a.md")
+            P.write_output([P.Block(0, "figure", page=2, img=img)], out, "md")
+            s = open(out, encoding="utf-8").read()
+        self.assertIn("![图 p3](figures/p003_f1.png)", s)
+
+    def test_dispatch_default_is_docx(self):
+        """默认仍是 Word：不给 --format 时写 .docx，不写 .md。"""
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "a.docx")
+            P.write_output([P.Block(0, "para", "正文")], out)
+            self.assertTrue(os.path.isfile(out))
+            self.assertFalse(os.path.isfile(os.path.join(td, "a.md")))
+
+
+class TestPasteImages(unittest.TestCase):
+    def test_images_become_one_pdf_page_per_image(self):
+        """粘贴 N 张截图 -> 一个 N 页 PDF，页面尺寸按 300DPI 还原原始像素。"""
+        import fitz
+        import img_to_pdf
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+            for i, (w, h) in enumerate(((600, 400), (900, 300))):
+                p = os.path.join(td, f"s{i}.png")
+                pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, w, h))
+                pix.set_rect(pix.irect, (255, 255, 255))
+                pix.save(p)
+                paths.append(p)
+            out = os.path.join(td, "paste.pdf")
+            self.assertEqual(img_to_pdf.build(out, paths), 0)
+            with fitz.open(out) as d:
+                self.assertEqual(d.page_count, 2)
+                self.assertAlmostEqual(d[0].rect.width, 600 / 300 * 72, places=1)
+                self.assertAlmostEqual(d[1].rect.height, 300 / 300 * 72, places=1)
+
+    def test_bad_image_is_skipped_not_fatal(self):
+        import fitz
+        import img_to_pdf
+        with tempfile.TemporaryDirectory() as td:
+            bad = os.path.join(td, "bad.png")
+            with open(bad, "wb") as f:
+                f.write(b"not an image")
+            out = os.path.join(td, "x.pdf")
+            self.assertEqual(img_to_pdf.build(out, [bad]), 2)   # 全坏 -> 明确失败
+
+
 class TestLanding(unittest.TestCase):
     def test_models_dir_resolution(self):
         """干净机器：无显式权重时返回空串，由 RapidOCR 自动准备，不抛异常。"""
@@ -179,6 +251,12 @@ class TestLanding(unittest.TestCase):
         finally:
             os.utime(target, (st.st_atime, st.st_mtime))
         self.assertNotEqual(s1, s2)
+
+    def test_cache_signature_separates_formats(self):
+        """同文件同参数只换输出格式，不能命中对方的缓存。"""
+        import server
+        self.assertNotEqual(server._cache_signature({"format": "docx"}),
+                            server._cache_signature({"format": "md"}))
 
 
 if __name__ == "__main__":
