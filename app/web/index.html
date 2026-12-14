@@ -9,7 +9,7 @@
     --bg:#0e1116; --panel:#151a22; --panel2:#1a2029; --line:#242c38;
     --text:#e7ebf2; --dim:#8b95a5; --dim2:#657084;
     --accent:#4f8cff; --accent2:#22c9a0; --warn:#eab308; --bad:#ef5b5b;
-    --r:12px;
+    --r:12px; --paper:#fbfaf6;
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -45,10 +45,7 @@
   .dot.bad{background:var(--bad)}
 
   /* ---------- layout ---------- */
-  main{
-    display:grid;grid-template-columns:352px minmax(0,1fr);
-    height:calc(100% - 56px);
-  }
+  .app{display:grid;grid-template-columns:344px minmax(0,1fr);height:calc(100% - 56px)}
   .side{border-right:1px solid var(--line);overflow:auto;padding:16px;background:#10151c;min-height:0}
   .stage{overflow:auto;padding:18px 20px;min-height:0}
 
@@ -84,9 +81,7 @@
   input[type=text]{width:130px}
   .switch{position:relative;width:38px;height:21px;flex:none}
   .switch input{opacity:0;width:0;height:0}
-  .switch i{
-    position:absolute;inset:0;background:#2a3340;border-radius:999px;transition:.18s;cursor:pointer;
-  }
+  .switch i{position:absolute;inset:0;background:#2a3340;border-radius:999px;transition:.18s;cursor:pointer}
   .switch i:after{
     content:"";position:absolute;width:15px;height:15px;border-radius:50%;background:#8e9aab;
     top:3px;left:3px;transition:.18s;
@@ -96,14 +91,16 @@
   .hint{color:var(--dim2);font-size:11.5px;line-height:1.5;margin-top:4px}
 
   .btn{
-    width:100%;margin-top:14px;padding:10px 14px;border-radius:10px;border:1px solid transparent;
+    padding:10px 14px;border-radius:10px;border:1px solid transparent;
     background:var(--accent);color:#08111c;font-weight:700;cursor:pointer;transition:.16s;
   }
   .btn:hover{filter:brightness(1.08)}
-  .btn:disabled{background:#2a3340;color:#6b7686;cursor:not-allowed}
-  .btn.ghost{background:#1b222c;border-color:var(--line);color:var(--text);font-weight:500;width:auto;margin:0}
+  .btn:disabled{background:#2a3340;color:#6b7686;cursor:not-allowed;filter:none}
+  .btn.ghost{background:#1b222c;border-color:var(--line);color:var(--text);font-weight:500}
   .btn.ghost:hover{border-color:#3a4657;background:#202835}
-  .btn.danger{background:#2a1c1f;border-color:#4a2a2f;color:#f2a3a3;font-weight:500;width:auto;margin:0}
+  .btn.danger{background:#2a1c1f;border-color:#4a2a2f;color:#f2a3a3;font-weight:500}
+  .btn.sm{padding:6px 11px;font-size:12.5px;border-radius:8px}
+  #go{width:100%;margin-top:14px}
 
   /* ---------- job list ---------- */
   .list-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
@@ -125,130 +122,144 @@
   .bar>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3f7dff,#22c9a0);transition:width .4s}
   .empty{color:var(--dim2);text-align:center;padding:44px 10px;font-size:13px;line-height:1.9}
 
-  /* ---------- detail ---------- */
-  .det-head{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px}
-  .det-head h2{margin:0;font-size:17px;font-weight:600;word-break:break-all}
-  .det-head .m{color:var(--dim2);font-size:12.5px;margin-top:3px}
-  .back{margin-top:2px;white-space:nowrap;flex:none}
+  /* ================= 全屏编辑台：左原文档 / 右识别结果 ================= */
+  .ed{position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;background:var(--bg)}
+  .ed[hidden]{display:none}
+  body.editing{overflow:hidden}
 
-  .prog{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px}
-  .prog .top{display:flex;align-items:baseline;gap:10px;margin-bottom:9px}
-  .prog .st{font-weight:600}
-  .prog .pct{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--dim);font-size:13px}
-  .track{height:6px;background:#1e2530;border-radius:3px;overflow:hidden}
-  .track>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3f7dff,#22c9a0);transition:width .5s}
-  .steps{display:flex;gap:6px;margin-top:11px;flex-wrap:wrap}
-  .step{font-size:11.5px;color:var(--dim2);padding:2px 8px;border:1px solid var(--line);border-radius:6px}
-  .step.act{color:#bcd4ff;border-color:#2f4a78;background:#141d2a}
-  .step.ok{color:#7ee0c0;border-color:#1f4a3f}
+  .ed-top{
+    flex:none;height:48px;display:flex;align-items:center;gap:10px;padding:0 10px;
+    border-bottom:1px solid var(--line);background:linear-gradient(180deg,#161c25,#10151b);
+  }
+  .ed-back{
+    flex:none;background:#1b222c;border:1px solid var(--line);color:var(--text);border-radius:8px;
+    padding:5px 10px;cursor:pointer;font-size:12.5px;
+  }
+  .ed-back:hover{border-color:#3a4657;background:#222b37}
+  .ed-tt{min-width:0;line-height:1.35}
+  .ed-nm{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw}
+  .ed-meta{font-size:11.5px;color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw}
+  .ed-chip{
+    flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;cursor:default;
+    color:#f0d089;background:#221c10;border:1px solid #3d3218;
+  }
+  .ed-st{
+    flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;
+    color:#7ee0c0;background:#12241f;border:1px solid #1f4a3f;
+  }
+  .ed-st.running{color:#9dc0ff;background:#131c2b;border-color:#26406b}
+  .ed-st.error,.ed-st.canceled{color:#f2a3a3;background:#241a1c;border-color:#4a2a2f}
+  .ed-tools{display:flex;align-items:center;gap:8px;flex:none}
+  .ed-dirty{font-size:12px;color:var(--warn);opacity:0;transition:.2s}
+  .ed-dirty.on{opacity:1}
 
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-top:12px}
-  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px}
-  .kpi .v{font-size:21px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:.4px}
-  .kpi .k{color:var(--dim2);font-size:11.5px;margin-top:1px}
-  .kpi.warn .v{color:var(--warn)} .kpi.bad .v{color:var(--bad)} .kpi.ok .v{color:var(--accent2)}
+  .ed-prog{flex:none;display:flex;align-items:center;gap:10px;padding:6px 16px;background:#10151b;border-bottom:1px solid var(--line)}
+  .ed-prog[hidden]{display:none}
+  .ed-prog .track{flex:1;height:4px;background:#1e2530;border-radius:3px;overflow:hidden}
+  .ed-prog .track>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#3f7dff,#22c9a0);transition:width .4s}
+  .ed-prog span{font-size:11.5px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis}
 
-  .tabs{display:flex;gap:4px;margin:18px 0 12px;border-bottom:1px solid var(--line)}
-  .tab{padding:7px 13px;font-size:13px;color:var(--dim);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
-  .tab.on{color:var(--text);border-color:var(--accent)}
-  .pane{display:none}.pane.on{display:block}
+  .ed-body{flex:1;display:grid;grid-template-columns:var(--lw,50%) 6px minmax(0,1fr);min-height:0}
+  .ed-left,.ed-right{display:flex;flex-direction:column;min-width:0;min-height:0}
+  .ed-right{background:#0a0d12}
+  /* 只看结果：左栏整列收掉，右侧吃满整个窗口 */
+  .ed.solo .ed-body{grid-template-columns:minmax(0,1fr)}
+  .ed.solo .ed-left,.ed.solo .ed-split{display:none}
+  .ed.solo .paper{width:min(100%,1320px)}
+  .ed-bar{
+    flex:none;height:34px;display:flex;align-items:center;gap:10px;padding:0 10px;
+    border-bottom:1px solid var(--line);background:#12171e;font-size:11.5px;color:var(--dim);
+  }
+  .ed-bar b{color:#dfe6f0;font-weight:600;font-size:12px}
+  .ed-bar .pg{font-variant-numeric:tabular-nums;color:#aab6c6;background:#1a212b;border:1px solid var(--line);
+    border-radius:6px;padding:0 7px;font-size:11.5px}
+  .ed-bar .chk{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;white-space:nowrap}
+  .ed-bar .chk input{accent-color:var(--accent);margin:0}
+  .ed-bar select{padding:2px 5px;border-radius:6px;font-size:11.5px}
+  .ed-bar .dim{color:var(--dim2);font-size:11.5px;white-space:nowrap}
+  .ed-scroll{flex:1;overflow:auto;min-height:0}
+  #leftScroll{background:#0b0f14;padding:10px 12px 60px}
+  #rightScroll{padding:0 0 80px}
 
-  .issues{display:flex;flex-direction:column;gap:8px}
-  .issue{background:#1b1710;border:1px solid #3d3218;border-left:3px solid var(--warn);border-radius:8px;padding:10px 12px}
-  .issue.bad{background:#1d1416;border-color:#4a2a2f;border-left-color:var(--bad)}
-  .issue b{display:block;font-size:12.5px;color:#f0d089;margin-bottom:2px}
-  .issue.bad b{color:#f2a3a3}
-  .issue span{font-size:12px;color:#a8b1c0;word-break:break-all}
-  .clean{background:#12211c;border:1px solid #1f4a3f;border-radius:8px;padding:10px 12px;color:#8fe3c8;font-size:12.5px}
+  .ed-split{
+    cursor:col-resize;background:#12171e;border-left:1px solid var(--line);border-right:1px solid var(--line);
+    position:relative;
+  }
+  .ed-split:after{
+    content:"";position:absolute;left:50%;top:50%;width:3px;height:34px;transform:translate(-50%,-50%);
+    border-radius:2px;background:#2f3a49;
+  }
+  .ed-split:hover:after,.ed-split.on:after{background:var(--accent)}
 
-  .acts{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
-  .logbox{
-    background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:12px;
-    font:12px/1.65 "Cascadia Mono",Consolas,"Courier New",monospace;color:#9fb0c4;
-    height:340px;overflow:auto;white-space:pre-wrap;word-break:break-all;
+  /* 左：原文档页图 */
+  .pglist{display:flex;flex-direction:column;gap:14px;align-items:center}
+  .pgshot{width:calc(var(--zw,1) * 100%);max-width:100%;flex:none;transition:box-shadow .15s}
+  .pgshot .pgnum{
+    font-size:11px;color:var(--dim2);margin:0 0 5px 2px;font-variant-numeric:tabular-nums;
   }
-  .logbox .ln{opacity:.95}
-  .logbox .ln.pg{color:#cfe0ff}
-  .logbox .ln.err{color:#ff9a9a}
-
-  /* 常驻日志抽屉：详情区改为 flex，内容自己滚，抽屉固定底部不遮挡。
-     高度用 vh 算——父级 .stage 的高度来自 grid 拉伸（used value），
-     height:100% 解析不到，会退化成 auto 把内容撑出视口。 */
-  .detwrap{display:flex;flex-direction:column;height:calc(100vh - 92px);min-height:0}
-  .detwrap .panescroll{flex:1 1 auto;min-height:80px;overflow:auto;padding-right:2px}
-  .logdock{
-    flex:0 0 auto;margin-top:12px;
-    border:1px solid var(--line);border-radius:10px;background:#0c1015;
-    overflow:hidden;
+  .pgshot.on .pgnum{color:#9dc0ff}
+  .pgwrap{
+    position:relative;aspect-ratio:var(--pg-ar,1/1.414);background:#151a20;border-radius:4px;
+    box-shadow:0 2px 14px rgba(0,0,0,.45);outline:1px solid #232b36;
   }
-  .logdock-hd{
-    display:flex;align-items:center;gap:9px;padding:8px 12px;background:#0e131a;
-    border-bottom:1px solid var(--line);font-size:12.5px;color:var(--dim);
-  }
-  .logdock-hd b{color:#e8edf5;font-weight:600;letter-spacing:.2px}
-  .logdock-hd .live{width:7px;height:7px;border-radius:50%;background:#22c9a0;animation:lpulse 1.8s ease-in-out infinite}
-  .logdock-hd .live.idle{background:#55617a;animation:none}
-  .logdock-hd .cnt{font:11.5px/1 "Cascadia Mono",Consolas,monospace;opacity:.8}
-  @keyframes lpulse{0%,100%{opacity:1}50%{opacity:.35}}
-  .logdock .logbox{height:150px;border:0;border-radius:0;padding:10px 12px;background:transparent}
-  .logdock.collapsed .logbox{display:none}
-  .logdock.collapsed .logdock-hd{border-bottom:0}
-  @media (max-height:760px){
-    .logdock .logbox{height:96px}
-    .detwrap .kpi .v{font-size:19px}
-  }
-
-  .doc{
-    background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:26px 30px;
-    max-height:520px;overflow:auto;font:15px/1.9 "SimSun","Songti SC",serif;
-  }
-  .doc p{margin:0 0 .55em;text-indent:2em}
-  .doc h1,.doc h2,.doc h3{text-indent:0;font-family:"Microsoft YaHei",sans-serif;margin:.9em 0 .5em}
-  .doc table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;font-family:"Microsoft YaHei",sans-serif}
-  .doc td,.doc th{border:1px solid #999;padding:5px 8px;text-indent:0}
-  .doc .tw{overflow:auto}
-  /* 在线改字：编辑态直接盖在成稿上，所见即所得，不用另开一屏 */
-  .doc textarea.edp{
-    width:100%;box-sizing:border-box;border:1px dashed #7aa2d0;border-radius:6px;
-    background:#fffef8;color:#1a1a1a;font:15px/1.9 "SimSun","Songti SC",serif;
-    padding:4px 6px;margin:0 0 .55em;resize:vertical;text-indent:0;
-  }
-  .doc h3 textarea.edp{font-family:"Microsoft YaHei",sans-serif;font-weight:700}
-  .doc input.edc{
-    width:100%;box-sizing:border-box;border:1px dashed #7aa2d0;border-radius:4px;
-    background:#fffef8;color:#1a1a1a;font:13px/1.6 "Microsoft YaHei",sans-serif;padding:3px 5px;
-  }
-  .doc textarea.edp:focus,.doc input.edc:focus{outline:2px solid #2f6fd0;border-color:transparent;background:#fff}
-  .mdview{
-    background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:18px 20px;
-    max-height:520px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-word;
-    font:13px/1.75 "Cascadia Mono",Consolas,"Courier New",monospace;
-  }
-  .pasterow{display:flex;align-items:center;gap:6px;margin-top:8px;font-size:11.5px;color:var(--dim2)}
-  .kbd{
-    display:inline-block;padding:0 5px;border:1px solid #35414f;border-bottom-width:2px;
-    border-radius:4px;background:#1a212b;color:#aab6c6;font:11px/16px "Cascadia Mono",Consolas,monospace;
+  .pgshot.on .pgwrap{outline-color:var(--accent);box-shadow:0 2px 18px rgba(79,140,255,.28)}
+  .pgwrap img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;border-radius:4px}
+  .pgwrap .ovl{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+  .pgwrap .skewtag{
+    position:absolute;top:6px;right:6px;font-size:10.5px;color:#eab308;background:#1b1710cc;
+    border:1px solid #3d3218;border-radius:5px;padding:1px 6px;
   }
 
-  .pv{display:grid;grid-template-columns:minmax(0,1fr) 130px;gap:14px}
-  .pv .full{background:#0c1015;border:1px solid var(--line);border-radius:10px;padding:10px;text-align:center}
-  .pv .full img{max-width:100%;border-radius:4px;box-shadow:0 6px 22px rgba(0,0,0,.5)}
-  .pagewrap{position:relative;display:inline-block;max-width:100%;line-height:0}
-  .pagewrap svg{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
-  .ovlbar{display:flex;align-items:center;gap:12px;justify-content:center;flex-wrap:wrap;
-    margin:8px 0 2px;font-size:12px;color:var(--dim)}
-  .ovlbar label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none}
-  .ovlbar input{accent-color:var(--accent);margin:0}
-  .lg{display:inline-flex;align-items:center;gap:4px;color:var(--dim2)}
-  .lg i{width:9px;height:9px;border-radius:2px;display:inline-block}
-  .thumbs{display:flex;flex-direction:column;gap:6px;max-height:560px;overflow:auto;padding-right:2px}
-  .thumb{border:1px solid var(--line);border-radius:5px;overflow:hidden;cursor:pointer;opacity:.55;transition:.12s;background:#0c1015}
-  .thumb:hover{opacity:.9}
-  .thumb.on{opacity:1;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-  .thumb img{width:100%;display:block}
-  .pgnav{display:flex;align-items:center;gap:8px;justify-content:center;margin-top:10px}
-  .pgnav input{width:58px;text-align:center}
-  .pgnav .sm{font-size:12px;color:var(--dim2)}
+  /* 右：可编辑的"纸"——单栏时尽量宽，双栏时按栏宽铺满 */
+  .paper{
+    width:min(100%,1040px);margin:0 auto 30px;background:var(--paper);color:#17181b;
+    border-radius:0 0 3px 3px;box-shadow:0 6px 30px rgba(0,0,0,.5);
+    padding:34px 40px 70px;min-height:calc(100% - 24px);
+    font:15.5px/1.95 "SimSun","Songti SC",serif;
+  }
+  .paper .ph{color:#8a8f99;text-align:center;padding:60px 10px;font:13px/1.8 "Microsoft YaHei",sans-serif}
+  .paper .ph.bad{color:#b4322f}
+  .blk{position:relative;margin:0 0 2px}
+  .blk:hover:after{
+    content:"第 " attr(data-page) " 页";position:absolute;right:-46px;top:4px;
+    font:10px/1.5 "Microsoft YaHei",sans-serif;color:#b9bec8;white-space:nowrap;
+  }
+  .blk.h1,.blk.h2,.blk.h3,.blk.h4{font-family:"Microsoft YaHei","PingFang SC",sans-serif;font-weight:700;margin:.85em 0 .45em}
+  .blk.h1 .edp{font-size:19px}
+  .blk.h2 .edp{font-size:16.5px}
+  .blk.h3 .edp{font-size:15.5px;font-weight:700}
+  .blk.p .edp{text-indent:2em}
+
+  /* 编辑控件平时"隐形"，看起来就是成稿正文；hover/聚焦才露出框 */
+  .edp{
+    display:block;width:100%;border:1px solid transparent;border-radius:5px;background:transparent;
+    color:#17181b;font:inherit;line-height:inherit;padding:1px 4px;margin:0 -5px;resize:none;
+    overflow:hidden;text-indent:inherit;font-family:inherit;
+  }
+  .edp:hover{background:#f2f0e9;border-color:#e0ddd2}
+  .edp:focus{outline:none;background:#fff;border-color:#9db8dd;box-shadow:0 0 0 3px rgba(79,140,255,.14)}
+  .blk.me .edp{background:#fffbe9;border-color:#e8d79a}
+  .blk.me .edp:focus{background:#fff;border-color:#9db8dd;box-shadow:0 0 0 3px rgba(79,140,255,.14)}
+
+  .tblwrap{margin:10px 0;overflow-x:auto}
+  .paper table{border-collapse:collapse;width:100%;font:13px/1.6 "Microsoft YaHei",sans-serif}
+  .paper td{border:1px solid #b9b9b9;padding:0;vertical-align:top;min-width:104px}
+  .edc{
+    display:block;width:100%;border:0;background:transparent;color:#17181b;resize:none;overflow:hidden;
+    font:13px/1.6 "Microsoft YaHei",sans-serif;padding:5px 8px;outline:none;
+    box-sizing:border-box;white-space:pre-wrap;word-break:break-word;
+  }
+  .edc:hover{background:#f2f0e9}
+  .edc:focus{background:#fff;box-shadow:inset 0 0 0 2px #7aa2d0}
+  .blk.me .edc{background:#fffbe9}
+
+  .ed-foot{
+    flex:none;height:34px;display:flex;align-items:center;gap:14px;padding:0 14px;
+    border-top:1px solid var(--line);background:#10151b;font-size:11.5px;color:var(--dim2);
+  }
+  .ed-foot b{color:#aab6c6;font-weight:500}
+  .ed-foot .kbd{border-bottom-width:1px}
+  .ed.solo .ed-foot{display:none}
 
   .toast{
     position:fixed;left:50%;bottom:26px;transform:translate(-50%,18px);opacity:0;
@@ -258,12 +269,30 @@
   .toast.on{opacity:1;transform:translate(-50%,0)}
   .toast.bad{border-color:#5a2b31;color:#ffb3b3}
 
+  /* 小菜单（下载/更多） */
+  .pop{
+    position:absolute;top:calc(100% + 6px);right:0;z-index:80;min-width:172px;
+    background:#1a2029;border:1px solid #2c3644;border-radius:10px;padding:6px;
+    box-shadow:0 12px 34px rgba(0,0,0,.55);display:none;
+  }
+  .pop.on{display:block}
+  .pop a,.pop button{
+    display:block;width:100%;text-align:left;background:none;border:0;border-radius:7px;
+    padding:8px 10px;font-size:12.5px;color:#d6dfec;cursor:pointer;text-decoration:none;
+  }
+  .pop a:hover,.pop button:hover{background:#232c39}
+  .pop .sep{height:1px;background:#2c3644;margin:5px 4px}
+  .pop .lab{font-size:10.5px;color:var(--dim2);padding:5px 10px 2px;letter-spacing:.4px}
+  .popwrap{position:relative}
+
   @media (max-width:900px){
-    main{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+    .app{grid-template-columns:1fr;grid-template-rows:auto 1fr}
     .side{border-right:0;border-bottom:1px solid var(--line);max-height:46vh}
-    .pv{grid-template-columns:1fr}
-    .thumbs{flex-direction:row;max-height:none;overflow-x:auto}
-    .thumb{width:64px;flex:none}
+    .ed-body{grid-template-columns:1fr;grid-template-rows:1fr 1fr}
+    .ed.solo .ed-body{grid-template-rows:minmax(0,1fr)}
+    .ed-split{display:none}
+    .paper{padding:26px 22px 50px}
+    .blk:hover:after{display:none}
   }
 </style>
 </head>
@@ -280,9 +309,9 @@
   <span class="pill" id="workPill" title="任务目录">—</span>
 </header>
 
-<main>
+<div class="app">
   <!-- ============ 左：上传与参数 ============ -->
-  <div class="side">
+  <aside class="side">
     <div class="card">
       <h3>1 · 选择文件</h3>
       <div class="drop" id="drop">
@@ -293,8 +322,7 @@
         <div class="t">拖入 PDF / 图片，或点击选择</div>
         <div class="s">扫描件 / 图文 / 带问题文字层都可以</div>
       </div>
-      <div class="pasterow"><span class="kbd">Ctrl</span><span>+</span><span class="kbd">V</span>
-        <span>粘贴 PDF 或截图，直接入队</span></div>
+      <div class="hint"><span class="kbd">Ctrl</span> + <span class="kbd">V</span> 粘贴 PDF 或截图，直接入队</div>
       <input type="file" id="file" accept="application/pdf,.pdf,image/png,image/jpeg,image/bmp,image/webp,image/gif" multiple hidden>
       <div class="file" id="fileBox">
         <div class="nm" id="fileName"></div>
@@ -346,36 +374,102 @@
       <div class="hint" id="optHint">2 列无线表需在「整页表格页」里指定页码。</div>
       <button class="btn" id="go" disabled>开始转换</button>
     </div>
-  </div>
+  </aside>
 
-  <!-- ============ 右：列表 / 详情 ============ -->
-  <div class="stage" id="stage">
-    <div id="listView">
-      <div class="list-head">
-        <h2>任务</h2><span class="count" id="jobCount"></span>
-        <div class="grow"></div>
-        <button class="btn ghost" id="refresh">刷新</button>
-      </div>
-      <div id="jobs"></div>
+  <!-- ============ 右：任务列表 ============ -->
+  <main class="stage">
+    <div class="list-head">
+      <h2>任务</h2><span class="count" id="jobCount"></span>
+      <div class="grow"></div>
+      <button class="btn ghost sm" id="refresh">刷新</button>
     </div>
+    <div id="jobs"></div>
+  </main>
+</div>
 
-    <div id="detailView" style="display:none"></div>
+<!-- ============ 全屏编辑台 ============ -->
+<div class="ed" id="editorView" hidden>
+  <div class="ed-top">
+    <button class="ed-back" id="edBack">← 任务</button>
+    <div class="ed-tt">
+      <div class="ed-nm" id="edName">—</div>
+      <div class="ed-meta" id="edMeta"></div>
+    </div>
+    <div class="grow"></div>
+    <span class="ed-chip" id="edIssue" hidden></span>
+    <span class="ed-st" id="edStatus">—</span>
+    <span class="ed-dirty" id="edDirty"></span>
+    <div class="ed-tools">
+      <button class="btn ghost sm" id="edSolo" title="只看识别结果，关掉左栏（快捷键 \）">只看结果</button>
+      <div class="popwrap">
+        <button class="btn ghost sm" id="edMore">下载 ▾</button>
+        <div class="pop" id="edPop"></div>
+      </div>
+      <button class="btn ghost sm" id="edReset" hidden>撤销修订</button>
+      <button class="btn sm" id="edSave" disabled>保存修订</button>
+    </div>
   </div>
-</main>
+
+  <div class="ed-prog" id="edProg" hidden>
+    <div class="track"><i id="edProgFill"></i></div>
+    <span id="edProgTxt"></span>
+  </div>
+
+  <div class="ed-body" id="edBody">
+    <section class="ed-left">
+      <div class="ed-bar">
+        <b>原文档</b>
+        <span class="pg"><span id="pgNow">1</span> / <span id="pgAll">1</span></span>
+        <label class="chk"><input type="checkbox" id="ovChk"> 识别框</label>
+        <div class="grow"></div>
+        <select id="zoomSel" title="缩放">
+          <option value="fit" selected>适应宽度</option>
+          <option value="page">整页</option>
+          <option value="1">100%</option>
+          <option value="1.3">130%</option>
+          <option value="1.7">170%</option>
+          <option value="2.2">220%</option>
+        </select>
+      </div>
+      <div class="ed-scroll" id="leftScroll">
+        <div class="pglist" id="pgList"></div>
+      </div>
+    </section>
+
+    <div class="ed-split" id="edSplit" title="拖动调整左右宽度"></div>
+
+    <section class="ed-right">
+      <div class="ed-bar">
+        <b>识别结果</b>
+        <span class="dim" id="rTip">点字即改，改完保存</span>
+        <div class="grow"></div>
+        <span class="dim" id="rStat"></span>
+        <label class="chk"><input type="checkbox" id="followChk" checked> 跟随原文档</label>
+      </div>
+      <div class="ed-scroll" id="rightScroll">
+        <div class="paper" id="paper"><div class="ph">载入中…</div></div>
+      </div>
+    </section>
+  </div>
+</div>
 
 <div class="toast" id="toast"></div>
 
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
-const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
+const $$ = (s) => Array.from(document.querySelectorAll(s));
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
-const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, mdText: null, logs: [], editing: false, editBlocks: null };
+const S = {
+  upload: null, jobs: [], cur: null, es: null, evCursor: 0,
+  blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
+  ovOn: false, zoom: "fit", syncLock: 0, loaded: false,
+};
 
 function toast(msg, bad) {
   const t = $("#toast"); t.textContent = msg; t.className = "toast on" + (bad ? " bad" : "");
-  clearTimeout(t._h); t._h = setTimeout(() => (t.className = "toast"), 2600);
+  clearTimeout(t._h); t._h = setTimeout(() => (t.className = "toast"), 2800);
 }
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -406,7 +500,7 @@ function bindDrop() {
   fi.onchange = () => { handleFiles(fi.files, false); fi.value = ""; };
 }
 
-/* 粘贴：白描那套习惯——Ctrl+V 直接进任务队列，不再点"开始转换"。
+/* 粘贴：Ctrl+V 直接进任务队列，不再点"开始转换"。
    单个 PDF 拖入仍走"先填参数再开始"，两种入口语义不同但各自符合直觉。 */
 function bindPaste() {
   document.addEventListener("paste", async (e) => {
@@ -440,7 +534,6 @@ async function handleFiles(list, instant) {
   if (!files.length) return;
   const pdfs = files.filter(isPdf), imgs = files.filter(isImg);
   if (!pdfs.length && !imgs.length) return toast("只接受 PDF 或图片", true);
-  // 单个 PDF + 非粘贴：只填入待转换区，让用户先调参数（保留原有可控性）
   if (!instant && pdfs.length === 1 && !imgs.length) return upload(pdfs[0]);
   const made = [];
   try {
@@ -533,10 +626,6 @@ async function loadJobs() {
     const r = await api("/api/jobs");
     S.jobs = r.jobs;
     renderJobs();
-    if (S.cur) {
-      const j = S.jobs.find((x) => x.id === S.cur.id);
-      if (j) { S.cur = j; paintLive(); }
-    }
   } catch (e) { /* 服务刚起时会短暂失败 */ }
 }
 
@@ -551,7 +640,8 @@ function renderJobs() {
   }
   host.innerHTML = "";
   S.jobs.forEach((j) => {
-    const n = el("div", "job" + (S.cur && S.cur.id === j.id ? " sel" : ""));
+    const n = document.createElement("div");
+    n.className = "job" + (S.cur && S.cur.id === j.id ? " sel" : "");
     n.onclick = () => openJob(j.id);
     const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
     n.innerHTML =
@@ -569,367 +659,409 @@ function renderJobs() {
   });
 }
 
-/* ---------------- 详情 ---------------- */
+/* ---------------- 编辑台 ---------------- */
 async function openJob(id) {
   if (S.es) { S.es.close(); S.es = null; }
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
-  S.tab = "overview"; S.page = 1; S.blocks = null; S.mdText = null; S.logs = [];
-  S.editing = false; S.editBlocks = null;
-  $("#listView").style.display = "none";
-  $("#detailView").style.display = "";
-  $("#detailView").innerHTML = '<div class="empty">载入中…</div>';
+  S.blocks = null; S.byI = {}; S.dirty = 0; S.page = 1; S.ovOn = false; S.loaded = false;
+  $("#ovChk").checked = false;
+  $("#editorView").hidden = false;
+  document.body.classList.add("editing");
+  $("#edName").textContent = S.cur.filename || "…";
+  $("#edMeta").textContent = "载入中…";
+  $("#paper").innerHTML = '<div class="ph">载入中…</div>';
+  $("#pgList").innerHTML = "";
+  $("#rStat").textContent = "";
+  $("#edPop").classList.remove("on");
   try {
     const r = await api("/api/jobs/" + id);
-    S.cur = r.job; S.logs = (r.job.logs || []).slice(-400);
+    S.cur = r.job;
     S.evCursor = r.events || 0;
-    S.page = 1; S.pages = r.job.pages || 0;
-    renderDetail();
-    if (S.cur.status === "running" || S.cur.status === "queued") attach();
+    S.pages = r.job.pages || 0;
+    S.loaded = true;
+    renderEditor();
+    toggleSolo(false);   // 每次进来先给对照视图，solo 由用户当场决定
+    if (r.job.status === "running" || r.job.status === "queued") {
+      $("#paper").innerHTML = '<div class="ph">正在识别，完成后自动载入，可直接在左栏核对原文档</div>';
+      attach();
+    } else {
+      loadEditable();
+    }
   } catch (e) {
-    $("#detailView").innerHTML = '<div class="empty">任务读取失败：' + esc(e.message) + "</div>";
+    $("#edMeta").textContent = "读取失败：" + e.message;
+    $("#paper").innerHTML = '<div class="ph bad">任务读取失败：' + esc(e.message) + "</div>";
   }
 }
 
-function backToList() {
+function closeEditor() {
   if (S.es) { S.es.close(); S.es = null; }
+  $("#editorView").hidden = true;
+  document.body.classList.remove("editing");
   S.cur = null;
-  $("#detailView").style.display = "none";
-  $("#listView").style.display = "";
-  renderJobs();
+  loadJobs();
 }
 
-function stepClass(name) {
-  const st = S.cur.stage || "";
-  const order = ["识别与还原", "交付前自检", "逐行复核"];
-  const idx = order.findIndex((o) => st.indexOf(o) === 0);
-  const me = order.indexOf(name);
-  if (indexOfSafe(st, name) >= 0 && (S.cur.status === "running")) return "step act";
-  if (idx > me) return "step ok";
-  if (S.cur.status === "done") return "step ok";
-  return "step";
-}
-function indexOfSafe(s, sub) { return s.indexOf(sub); }
-
-function renderDetail() {
-  const j = S.cur;
-  const a = (j.summary && j.summary.audit) || null;
-  const v = (j.summary && j.summary.verify) || null;
-  const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
-  const showProg = j.status === "running" || j.status === "queued";
-
-  let kpis = "";
-  if (a) {
-    const issues = (a.issues || []).length;
-    kpis = '<div class="grid">' +
-      kpi(a.pages, "页") + kpi(a.paragraphs, "正文段") + kpi(a.tables, "表格") +
-      kpi(a.headings || 0, "标题") +
-      '<div class="kpi ' + (issues ? "warn" : "ok") + '"><div class="v">' + issues + '</div><div class="k">疑点类别</div></div>' +
-      (v ? '<div class="kpi ' + (v.doubts ? "warn" : "ok") + '"><div class="v">' + v.doubts + '</div><div class="k">存疑行</div></div>' : "") +
-      (a.hidden && a.hidden.length ? '<div class="kpi bad"><div class="v">' + a.hidden.length + '</div><div class="k">隐藏文字</div></div>' : "") +
-      (a.injections && a.injections.length ? '<div class="kpi bad"><div class="v">' + a.injections.length + '</div><div class="k">注入文本</div></div>' : "") +
-      "</div>";
-  }
-
-  const body =
-    '<div class="detwrap">' +
-    '<div class="det-head">' +
-      '<button class="btn ghost back" id="backBtn">← 返回</button>' +
-      '<div style="min-width:0"><h2>' + esc(j.filename) + '</h2>' +
-      '<div class="m">' + j.pages + " 页 · " + esc(j.created) + " · 用时 " + (j.elapsed || 0) + "s" +
-      " · 输出 " + (j.format === "md" ? "Markdown" : "Word") +
-      " · DPI " + ((j.opts && j.opts.dpi) || 300) + " · 表格 " + ((j.opts && j.opts.table_mode) || "auto") +
-      " · 复核 " + ((j.opts && j.opts.verify) || "auto") + "</div></div>" +
-      '<div class="grow"></div>' +
-      '<span class="tag ' + j.status + '">' + (STATUS_TXT[j.status] || j.status) + "</span>" +
-    "</div>" +
-    (showProg ? '<div class="prog"><div class="top"><span class="st" id="stageTxt">' + esc(j.stage) + '</span>' +
-      '<span class="pct" id="pctTxt">' + pct + '%</span></div>' +
-      '<div class="track"><i id="trackFill" style="width:' + pct + '%"></i></div>' +
-      '<div class="steps" id="steps">' +
-      ["识别与还原", "交付前自检", "逐行复核"].map((s) => '<span class="' + stepClass(s) + '">' + s + "</span>").join("") +
-      "</div></div>" : "") +
-    (j.status === "error" ? '<div class="card" style="border-color:#4a2a2f;background:#1d1416;margin-top:12px">' +
-      '<b style="color:#ffb3b3">转换失败</b><div style="color:#c8a0a0;font-size:12.5px;margin-top:4px">' +
-      esc(j.error || "未知错误") + "</div></div>" : "") +
-    kpis +
-    '<div class="tabs">' +
-      tab("overview", "自检结果") +
-      tab("docx", (j.format === "md" ? "Markdown" : "成稿预览")) +
-      tab("pages", "逐页对照") +
-    "</div>" +
-    '<div class="panescroll">' +
-      '<div class="pane on" id="pane-overview"></div>' +
-      '<div class="pane" id="pane-docx"><div class="empty">按「成稿预览」加载</div></div>' +
-      '<div class="pane" id="pane-pages"><div class="empty">按「逐页对照」加载</div></div>' +
-    "</div>" +
-    '<div class="logdock" id="logDock">' +
-      '<div class="logdock-hd">' +
-        '<i class="live" id="logLive"></i><b>运行日志</b>' +
-        '<span class="cnt" id="logCnt"></span>' +
-        '<span class="grow"></span>' +
-        '<button class="btn ghost" id="logToggle">收起</button>' +
-      "</div>" +
-      '<div class="logbox" id="logBox"></div>' +
-    "</div>" +
-    "</div>";
-
-  $("#detailView").innerHTML = body;
-  $("#backBtn").onclick = backToList;
-  document.querySelectorAll(".tab").forEach((t) => t.onclick = () => switchTab(t.dataset.k));
-  const dock = $("#logDock"), tg = $("#logToggle");
-  if (tg && dock) {
-    tg.onclick = () => { tg.textContent = dock.classList.toggle("collapsed") ? "展开" : "收起"; };
-  }
-  renderOverview();
-  renderLog();
-  switchTab(S.tab, true);
-}
-
-function kpi(v, k) { return '<div class="kpi"><div class="v">' + v + '</div><div class="k">' + k + "</div></div>"; }
-function tab(k, label) {
-  return '<div class="tab' + (S.tab === k ? " on" : "") + '" data-k="' + k + '">' + label + "</div>";
-}
-
-function renderOverview() {
-  const host = $("#pane-overview");
-  if (!host) return;
+function firstPageAR() {
   const j = S.cur, a = (j.summary && j.summary.audit) || null;
-  if (!a) {
-    host.innerHTML = '<div class="empty">' + (j.status === "done" ? "本次任务未产生自检数据" : "自检尚未开始") + "</div>";
-    return;
-  }
-  let h = "";
-  if (!(a.issues || []).length) {
-    h += '<div class="clean">未发现明显疑点。安全扫描：' +
-      (a.hidden && a.hidden.length ? "隐藏文字 " + a.hidden.length + " 处" : "未发现隐藏文字层") + "；" +
-      (a.injections && a.injections.length ? "注入文本 " + a.injections.length + " 处" : "未检出提示注入") + "。</div>";
-  } else {
-    h += '<div class="issues">';
-    a.issues.forEach((it) => {
-      h += '<div class="issue"><b>' + esc(it.title) + "</b><span>" + esc(it.detail) + "</span></div>";
-    });
-    h += "</div>";
-  }
-  if (a.hidden && a.hidden.length) {
-    h += '<div class="issue bad" style="margin-top:10px"><b>该 PDF 的文字层含隐藏内容</b><span>' +
-      a.hidden.slice(0, 6).map((x) => "第 " + x.page + " 页：" + esc((x.text || "").slice(0, 40)) + "（" + esc(x.reason) + "）").join("<br>") +
-      '<br><span style="color:#8b95a5">本流水线强制 OCR、从不读文字层，这些内容不会进交付件；但文件被改过，建议向来源核实。</span></span></div>';
-  }
-  if (a.injections && a.injections.length) {
-    h += '<div class="issue bad" style="margin-top:10px"><b>检出疑似提示注入文本（已原样保留，未执行）</b><span>' +
-      a.injections.slice(0, 6).map((x) => esc(x.pattern) + "：" + esc((x.text || "").slice(0, 50))).join("<br>") + "</span></div>";
-  }
-  const v = (j.summary && j.summary.verify) || null;
-  if (v) h += '<div class="hint" style="margin-top:10px">逐行复核：页 ' + esc(v.pages || "全部") + "，存疑 " + v.doubts + " 处。</div>";
+  if (a && a.page_ar) return a.page_ar;
+  return "1/1.414";
+}
 
-  h += '<div class="acts">' +
-    (j.has_md ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/md" download>下载 Markdown</a>' : "") +
-    (j.has_docx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/docx" download>' +
-      (j.format === "md" ? "下载 Word（自检底稿）" : "下载 Word") + "</a>" : "") +
-    (j.has_xlsx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/xlsx" download>下载表格 xlsx</a>' : "") +
-    (j.has_report ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/report" download>自检报告</a>' : "") +
-    (j.has_doubts ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/doubts" download>存疑清单</a>' : "") +
-    (j.has_edits ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/changelog" download>修订记录（' +
-      (j.edits_count || 0) + "）</a>" : "") +
-    '<button class="btn ghost" id="openDir">打开所在文件夹</button>' +
-    '<button class="btn ghost" id="retryBtn">按新参数重跑</button>' +
-    (j.status === "running" ? '<button class="btn danger" id="cancelBtn">取消</button>' : "") +
-    "</div>";
-  host.innerHTML = h;
-  const od = $("#openDir");
-  if (od) od.onclick = () => api("/api/jobs/" + j.id + "/open", { method: "POST" }).catch((e) => toast(e.message, true));
-  const rb = $("#retryBtn");
+function renderEditor() {
+  const j = S.cur, a = (j.summary && j.summary.audit) || null;
+  const v = (j.summary && j.summary.verify) || null;
+  $("#edName").textContent = j.filename;
+  $("#edName").title = j.filename;
+  const bits = [j.pages + " 页"];
+  if (a) {
+    if (a.paragraphs != null) bits.push(a.paragraphs + " 段");
+    if (a.tables) bits.push(a.tables + " 表");
+    if (a.headings) bits.push(a.headings + " 标题");
+  }
+  bits.push(j.format === "md" ? "Markdown" : "Word");
+  bits.push("DPI " + ((j.opts && j.opts.dpi) || 300));
+  bits.push("用时 " + (j.elapsed || 0) + "s");
+  $("#edMeta").textContent = bits.join(" · ");
+  $("#edMeta").title = $("#edMeta").textContent;
+
+  const st = $("#edStatus");
+  st.textContent = STATUS_TXT[j.status] || j.status;
+  st.className = "ed-st " + j.status;
+
+  const issues = (a && a.issues) || [];
+  const chip = $("#edIssue");
+  if (issues.length) {
+    chip.hidden = false;
+    chip.textContent = issues.length + " 类疑点待核";
+    chip.title = issues.map((x) => x.title + "：" + x.detail).join("\n") +
+      (v ? "\n逐行复核存疑 " + v.doubts + " 处" : "");
+  } else {
+    chip.hidden = true;
+  }
+
+  $("#edReset").hidden = !j.has_edits;
+  $("#edReset").textContent = "撤销修订" + (j.edits_count ? "（" + j.edits_count + "）" : "");
+  renderPop();
+  const keepTop = $("#leftScroll").scrollTop || 0;   // 保存后重建左栏，别把人的阅读位置弹回顶部
+  renderPages();
+  $("#leftScroll").scrollTop = keepTop;
+  renderProgress();
+}
+
+function renderPop() {
+  const j = S.cur;
+  const items = [];
+  if (j.has_docx) items.push('<a href="/api/jobs/' + j.id + '/docx" download>' +
+    (j.format === "md" ? "下载 Word（自检底稿）" : "下载 Word 成稿") + "</a>");
+  if (j.has_md) items.push('<a href="/api/jobs/' + j.id + '/md" download>下载 Markdown</a>');
+  if (j.has_xlsx) items.push('<a href="/api/jobs/' + j.id + '/xlsx" download>下载表格 xlsx</a>');
+  const more = [];
+  if (j.has_report) more.push('<a href="/api/jobs/' + j.id + '/report" download>自检报告</a>');
+  if (j.has_doubts) more.push('<a href="/api/jobs/' + j.id + '/doubts" download>存疑清单</a>');
+  if (j.has_edits) more.push('<a href="/api/jobs/' + j.id + '/changelog" download>修订记录（' + (j.edits_count || 0) + "）</a>");
+  let h = items.length ? items.join("") : '<span class="lab">尚无交付件</span>';
+  if (more.length) h += '<div class="sep"></div><div class="lab">过程文件</div>' + more.join("");
+  h += '<div class="sep"></div><button id="popOpen">打开所在文件夹</button>' +
+       '<button id="popRetry">按当前参数重跑</button>';
+  if (j.status === "running") h += '<button id="popCancel">取消任务</button>';
+  const pop = $("#edPop");
+  pop.innerHTML = h;
+  const od = $("#popOpen");
+  if (od) od.onclick = () => api("/api/jobs/" + j.id + "/open", { method: "POST" })
+    .then(() => toast("已打开文件夹")).catch((e) => toast(e.message, true));
+  const rb = $("#popRetry");
   if (rb) rb.onclick = async () => {
     try {
       const r = await api("/api/jobs/" + j.id + "/retry", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ opts: currentOpts() })
       });
+      pop.classList.remove("on");
       await loadJobs(); openJob(r.job.id);
     } catch (e) { toast(e.message, true); }
   };
-  const cb = $("#cancelBtn");
-  if (cb) cb.onclick = () => api("/api/jobs/" + j.id + "/cancel", { method: "POST" }).then(() => toast("已请求取消")).catch((e) => toast(e.message, true));
+  const cb = $("#popCancel");
+  if (cb) cb.onclick = () => api("/api/jobs/" + j.id + "/cancel", { method: "POST" })
+    .then(() => toast("已请求取消")).catch((e) => toast(e.message, true));
 }
 
-let logRaf = 0;
-function scheduleLog() {
-  if (logRaf) return;
-  logRaf = requestAnimationFrame(() => { logRaf = 0; renderLog(); });
+function renderProgress() {
+  const j = S.cur;
+  const live = j.status === "running" || j.status === "queued";
+  const box = $("#edProg");
+  box.hidden = !live;
+  if (!live) return;
+  const pct = Math.round(j.progress || 0);
+  $("#edProgFill").style.width = pct + "%";
+  $("#edProgTxt").textContent = (j.stage || "排队中") + " · " + pct + "%";
 }
 
-function renderLog() {
-  const box = $("#logBox");
-  if (!box) return;
-  // 用户正往上翻看时不要把他拽回底部
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
-  box.innerHTML = S.logs.slice(-260).map((l) =>
-    '<div class="ln' + (/^\[page/.test(l) ? " pg" : "") + (/error|ERROR|Traceback|失败|rejected/.test(l) ? " err" : "") + '">' + esc(l) + "</div>"
-  ).join("");
-  if (atBottom) box.scrollTop = box.scrollHeight;
-  const cnt = $("#logCnt");
-  if (cnt) cnt.textContent = S.logs.length ? S.logs.length + " 行" : "";
-  const lv = $("#logLive");
-  if (lv) lv.classList.toggle("idle", !(S.cur && (S.cur.status === "running" || S.cur.status === "queued")));
-}
-
-async function switchTab(k, silent) {
-  if (!document.getElementById("pane-" + k)) k = "overview";
-  S.tab = k;
-  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.k === k));
-  document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("on", p.id === "pane-" + k));
-  if (k === "docx") { if (S.cur && S.cur.format === "md") await loadMd(); else await loadDocx(); }
-  if (k === "pages") loadPages();
-}
-
-/* Markdown 任务直接看原文：它是给下游编辑器/知识库用的，渲染成网页反而看不到
-   表格对齐和标题层级这些真正要检查的东西。 */
-async function loadMd() {
-  const host = $("#pane-docx");
-  if (!host) return;
-  if (S.mdText != null) return paintMd();
-  if (!S.cur.has_md) { host.innerHTML = '<div class="empty">Markdown 尚未生成</div>'; return; }
-  host.innerHTML = '<div class="empty">加载 Markdown…</div>';
-  try {
-    const r = await fetch("/api/jobs/" + S.cur.id + "/md");
-    if (!r.ok) throw new Error("读取失败 HTTP " + r.status);
-    S.mdText = await r.text();
-    paintMd();
-  } catch (e) { host.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
-}
-
-function paintMd() {
-  const host = $("#pane-docx");
-  if (!host) return;
-  host.innerHTML =
-    '<div class="acts" style="margin:0 0 10px"><button class="btn ghost" id="cpMd">复制全文</button>' +
-    '<span class="hint" style="align-self:center">' + S.mdText.length + " 字符 · 标题 " +
-    (S.mdText.match(/^#{1,6} /gm) || []).length + " 个</span></div>" +
-    '<pre class="mdview">' + esc(S.mdText) + "</pre>";
-  const cp = $("#cpMd");
-  if (cp) cp.onclick = () => navigator.clipboard.writeText(S.mdText)
-    .then(() => toast("已复制到剪贴板"))
-    .catch(() => toast("复制失败，请手动选择", true));
-}
-
-async function loadDocx() {
-  const host = $("#pane-docx");
-  if (!host || S.blocks) { if (S.blocks) paintBlocks(); return; }
-  if (!S.cur.has_docx) { host.innerHTML = '<div class="empty">成稿尚未生成</div>'; return; }
-  host.innerHTML = '<div class="empty">加载成稿…</div>';
-  try {
-    const r = await api("/api/jobs/" + S.cur.id + "/docx-blocks");
-    S.blocks = r.blocks; paintBlocks();
-  } catch (e) { host.innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; }
-}
-
-function paintBlocks() {
-  const host = $("#pane-docx");
-  if (!host) return;
-  if (!S.editing && !S.blocks) return;
-  let h = '<div class="acts" style="margin:0 0 10px">';
-  if (S.editing) {
-    h += '<button class="btn" id="edSave">保存修订并重生成稿</button>' +
-         '<button class="btn ghost" id="edCancel">取消</button>' +
-         (S.cur.has_edits ? '<button class="btn danger" id="edReset">撤销全部修订</button>' : "") +
-         '<span class="hint" style="align-self:center">直接改文字/单元格；保存后按同一套版式重印，并生成修订记录</span>';
-  } else {
-    h += '<button class="btn ghost" id="edStart">在线改字</button>' +
-         (S.cur.has_edits
-           ? '<span class="hint" style="align-self:center">已人工修订 ' + (S.cur.edits_count || 0) +
-             ' 处，可用上方「修订记录」逐条核对</span>'
-           : "");
+/* 左栏：原文档逐页，懒加载 */
+function renderPages() {
+  const list = $("#pgList");
+  const n = Math.max(1, S.pages || 1);
+  const ar = firstPageAR();
+  let h = "";
+  for (let p = 1; p <= n; p++) {
+    h += '<div class="pgshot' + (p === S.page ? " on" : "") + '" data-p="' + p + '">' +
+      '<div class="pgnum">第 ' + p + " 页</div>" +
+      '<div class="pgwrap" style="--pg-ar:' + ar + '">' +
+      '<img loading="lazy" alt="第 ' + p + ' 页" src="/api/jobs/' + S.cur.id + "/page/" + p + '">' +
+      '<svg class="ovl" data-p="' + p + '" preserveAspectRatio="none"></svg>' +
+      "</div></div>";
   }
-  h += "</div>";
+  list.innerHTML = h;
+  $("#pgAll").textContent = n;
+  $("#pgNow").textContent = S.page;
+  applyZoom();
+  list.querySelectorAll("img").forEach((img) => {
+    img.addEventListener("error", () => { img.style.opacity = ".25"; });
+  });
+}
 
-  if (S.editing && S.editBlocks) {
-    h += '<div class="doc">';
-    S.editBlocks.forEach((b) => {
-      if (b.kind === "table") {
-        h += '<div class="tw"><table>' + (b.rows || []).map((r, ri) =>
-          "<tr>" + r.map((c, ci) =>
-            '<td><input class="edc" data-k="' + b.i + ":" + ri + ":" + ci +
-            '" value="' + esc(c) + '"></td>').join("") + "</tr>").join("") + "</table></div>";
-      } else if (b.kind === "h") {
-        h += '<h3><textarea class="edp" data-i="' + b.i + '">' + esc(b.text) + "</textarea></h3>";
-      } else {
-        h += '<textarea class="edp" data-i="' + b.i + '">' + esc(b.text) + "</textarea>";
-      }
-    });
-    h += "</div>";
-    host.innerHTML = h;
-    host.querySelectorAll("textarea.edp").forEach((t) => {
-      t.style.height = Math.max(30, t.scrollHeight + 4) + "px";
-    });
-    $("#edSave").onclick = saveEdits;
-    $("#edCancel").onclick = () => { S.editing = false; S.editBlocks = null; paintBlocks(); };
-    const rs = $("#edReset");
-    if (rs) rs.onclick = resetEdits;
+function pageARValue() {
+  const [x, y] = String(firstPageAR()).split("/").map(Number);
+  return (x && y) ? y / x : 1.414;
+}
+
+function applyZoom() {
+  const v = $("#zoomSel").value;
+  S.zoom = v;
+  const list = $("#pgList"), box = $("#leftScroll");
+  if (!list || !box) return;
+  if (v === "fit") { list.style.setProperty("--zw", 1); return; }
+  if (v === "page") {
+    // 整页视图：让一页正好塞进可视高度，版式一眼看全（多页时逐页往下滚）
+    const availH = Math.max(240, box.clientHeight - 34);
+    const availW = Math.max(160, box.clientWidth - 26);
+    const w = Math.min(availW, availH / pageARValue());
+    list.style.setProperty("--zw", (w / availW).toFixed(3));
     return;
   }
-
-  h += '<div class="doc">';
-  S.blocks.forEach((b) => {
-    if (b.kind === "table") {
-      h += '<div class="tw"><table>' + b.rows.map((r) =>
-        "<tr>" + r.map((c) => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</table></div>";
-    } else if (b.kind === "h") {
-      h += "<h3>" + esc(b.text) + "</h3>";
-    } else {
-      h += "<p>" + esc(b.text) + "</p>";
-    }
-  });
-  h += "</div>";
-  host.innerHTML = h;
-  const eb = $("#edStart");
-  if (eb) eb.onclick = startEdit;
+  list.style.setProperty("--zw", +v);
 }
 
-async function startEdit() {
-  S.editBlocks = null;
+function markPage(p, scrollLeft) {
+  if (!p || p < 1) return;
+  S.page = p;
+  $("#pgNow").textContent = p;
+  $$(".pgshot").forEach((d) => d.classList.toggle("on", +d.dataset.p === p));
+  if (scrollLeft) {
+    const d = document.querySelector('.pgshot[data-p="' + p + '"]');
+    const box = $("#leftScroll");
+    if (d && box) {
+      S.syncLock = Date.now() + 300;
+      box.scrollTop += d.getBoundingClientRect().top - box.getBoundingClientRect().top - 8;
+    }
+  }
+  if (S.ovOn) drawOverlay(p);
+}
+
+function onLeftScroll() {
+  const box = $("#leftScroll");
+  if (!box) return;
+  const top = box.getBoundingClientRect().top;
+  let cur = null;
+  $$(".pgshot").forEach((d) => {
+    const r = d.getBoundingClientRect();
+    if (r.top <= top + 30 && r.bottom > top + 30) cur = +d.dataset.p;
+  });
+  if (cur && cur !== S.page) markPage(cur, false);
+}
+
+/* 识别框叠加：坐标来自底稿 base.json（canonical 300dpi 像素），可直接当 viewBox 用 */
+async function drawOverlay(page) {
+  const svg = document.querySelector('.ovl[data-p="' + page + '"]');
+  if (!svg || !S.cur) return;
+  if (!S.ovOn) { svg.innerHTML = ""; return; }
+  const id = S.cur.id;
+  let d;
+  try { d = await api("/api/jobs/" + id + "/layout/" + page); }
+  catch (e) { svg.innerHTML = ""; return; }
+  if (!S.ovOn || S.page !== page || S.cur.id !== id) return;
+  svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
+  let h = "";
+  (d.tables || []).forEach((t) => {
+    if (!t.box) return;
+    const [x0, y0, x1, y1] = t.box;
+    h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+      '" height="' + Math.max(1, y1 - y0) + '" fill="none" stroke="#22c9a0" stroke-width="2" ' +
+      'vector-effect="non-scaling-stroke" opacity=".95"/>';
+  });
+  (d.lines || []).forEach((l) => {
+    if (!l.box) return;
+    const [x0, y0, x1, y1] = l.box;
+    const low = l.score != null && l.score < 0.9;
+    const stroke = l.dropped ? "#ef5b5b" : (low ? "#eab308" : "#4f8cff");
+    const w = l.dropped ? 2 : (low ? 1.6 : 1);
+    h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+      '" height="' + Math.max(1, y1 - y0) + '" fill="' + (l.dropped ? "rgba(239,91,91,.12)" : "none") +
+      '" stroke="' + stroke + '" stroke-width="' + w + '" vector-effect="non-scaling-stroke" opacity="' +
+      (l.dropped ? .95 : .7) + '"/>';
+  });
+  svg.innerHTML = h;
+  const wrap = svg.parentElement;
+  const old = wrap.querySelector(".skewtag");
+  if (old) old.remove();
+  if (d.skew) {
+    const t = document.createElement("div");
+    t.className = "skewtag";
+    t.textContent = "已纠偏 " + d.skew + "°";
+    wrap.appendChild(t);
+  }
+}
+
+/* 右栏：可编辑的成稿 */
+async function loadEditable() {
+  const paper = $("#paper");
+  paper.innerHTML = '<div class="ph">载入识别结果…</div>';
   try {
     const r = await api("/api/jobs/" + S.cur.id + "/editable");
-    S.editBlocks = r.blocks;
-    S.editing = true;
-    paintBlocks();
-    toast("可直接改字；只提交改过的段落与单元格");
-  } catch (e) { toast(e.message, true); }
+    S.blocks = r.blocks || [];
+    S.byI = {};
+    S.blocks.forEach((b) => { S.byI[b.i] = b; });
+    if (r.pages) { S.pages = r.pages; $("#pgAll").textContent = Math.max(1, r.pages); }
+    paintPaper();
+    updateDirty();
+  } catch (e) {
+    paper.innerHTML = '<div class="ph bad">' + esc(e.message) + "</div>";
+    $("#edSave").disabled = true;
+    $("#rStat").textContent = "";
+  }
 }
 
-function editDiff() {
-  const paras = {}, cells = {};
-  const byIdx = {};
-  (S.editBlocks || []).forEach((b) => { byIdx[b.i] = b; });
-  document.querySelectorAll("#pane-docx textarea.edp").forEach((t) => {
-    const i = +t.dataset.i, src = byIdx[i];
-    if (src && t.value !== src.text) paras[i] = t.value;
+function paintPaper() {
+  const paper = $("#paper");
+  if (!S.blocks || !S.blocks.length) {
+    paper.innerHTML = '<div class="ph">这份材料没有识别出文字。检查左侧原文档，或换 DPI 重跑。</div>';
+    return;
+  }
+  let h = "";
+  S.blocks.forEach((b) => {
+    const pg = b.page || 1;
+    if (b.kind === "table") {
+      const rows = b.rows || [];
+      h += '<div class="blk' + (b.edited ? " me" : "") + '" data-i="' + b.i + '" data-page="' + pg + '">' +
+        '<div class="tblwrap"><table><tbody>' +
+        rows.map((r, ri) => "<tr>" + r.map((c, ci) =>
+          '<td><textarea class="edc" data-k="' + b.i + ":" + ri + ":" + ci +
+          '" spellcheck="false" rows="1">' + esc(c) + "</textarea></td>").join("") + "</tr>").join("") +
+        "</tbody></table></div></div>";
+    } else {
+      const lvl = b.kind === "h" ? Math.min(4, Math.max(1, b.level || 1)) : 0;
+      const cls = b.kind === "h" ? "h" + lvl : "p";
+      h += '<div class="blk ' + cls + (b.edited ? " me" : "") + '" data-i="' + b.i + '" data-page="' + pg + '">' +
+        '<textarea class="edp" data-i="' + b.i + '" spellcheck="false" rows="1">' +
+        esc(b.text) + "</textarea></div>";
+    }
   });
-  document.querySelectorAll("#pane-docx input.edc").forEach((t) => {
+  paper.innerHTML = h;
+  $$("#paper textarea.edp").forEach((t) => {
+    autoGrow(t);
+    t.addEventListener("input", () => { autoGrow(t); markDirtySoon(); });
+  });
+  $$("#paper textarea.edc").forEach((t) => {
+    autoGrow(t);
+    t.addEventListener("input", () => { autoGrow(t); markDirtySoon(); });
+  });
+  $("#rStat").textContent = S.blocks.length + " 块";
+}
+
+function autoGrow(t) {
+  t.style.height = "auto";
+  t.style.height = Math.max(t.scrollHeight + 2, 24) + "px";
+}
+
+function autoGrowAll() {
+  $$("#paper textarea.edp").forEach(autoGrow);
+}
+
+/* 只看结果：左栏整列收起，正文独占整个窗口（改稿时最常用） */
+function toggleSolo(force) {
+  const ed = $("#editorView");
+  const on = force == null ? !ed.classList.contains("solo") : !!force;
+  ed.classList.toggle("solo", on);
+  $("#edSolo").textContent = on ? "对照原文档" : "只看结果";
+  localStorage.setItem("wc.solo", on ? "1" : "");
+  requestAnimationFrame(() => { autoGrowAll(); if (on) drawOverlay(S.page); });
+}
+
+
+let dirtyTimer = 0;
+function markDirtySoon() {
+  clearTimeout(dirtyTimer);
+  dirtyTimer = setTimeout(updateDirty, 180);
+}
+
+/* 两个基准，别混：
+   - collectDiff 对比 orig（OCR 原文）：提交给服务端的是"相对底稿的全量差异"，
+     这样已有修订不会被这次提交冲掉，改回原文的项也会自然从 edits.json 里消失。
+   - countUnsaved 对比 text（上次保存后的合并态）：只用来判断"这回改了没有"。 */
+function collectDiff() {
+  const paras = {}, cells = {};
+  $$("#paper textarea.edp").forEach((t) => {
+    const i = +t.dataset.i, src = S.byI[i];
+    if (src && t.value !== (src.orig != null ? src.orig : src.text)) paras[i] = t.value;
+  });
+  $$("#paper textarea.edc").forEach((t) => {
     const [bi, r, c] = t.dataset.k.split(":").map(Number);
-    const src = byIdx[bi];
-    const old = src && src.rows && src.rows[r] ? src.rows[r][c] : null;
-    if (old !== null && t.value !== old) cells[t.dataset.k] = t.value;
+    const src = S.byI[bi];
+    const rows = src && (src.orig_rows || src.rows);
+    const old = rows && rows[r] ? rows[r][c] : null;
+    if (old != null && t.value !== old) cells[t.dataset.k] = t.value;
   });
   return { paras, cells };
 }
 
+function countUnsaved() {
+  let n = 0;
+  $$("#paper textarea.edp").forEach((t) => {
+    const src = S.byI[+t.dataset.i];
+    if (src && t.value !== (src.text != null ? src.text : src.orig)) n++;
+  });
+  $$("#paper textarea.edc").forEach((t) => {
+    const [bi, r, c] = t.dataset.k.split(":").map(Number);
+    const src = S.byI[bi];
+    const rows = src && src.rows;
+    const old = rows && rows[r] ? rows[r][c] : null;
+    if (old != null && t.value !== old) n++;
+  });
+  return n;
+}
+
+function updateDirty() {
+  S.dirty = countUnsaved();
+  const btn = $("#edSave");
+  btn.disabled = S.dirty === 0;
+  btn.textContent = S.dirty ? "保存修订（" + S.dirty + " 处）" : "保存修订";
+  const tag = $("#edDirty");
+  tag.textContent = S.dirty ? "有 " + S.dirty + " 处未保存" : "";
+  tag.classList.toggle("on", S.dirty > 0);
+  if (S.blocks) {
+    $("#rStat").textContent = S.blocks.length + " 块" +
+      (S.cur && S.cur.has_edits ? " · 已修订 " + (S.cur.edits_count || 0) + " 处" : "");
+  }
+}
+
 async function saveEdits() {
-  const d = editDiff();
+  const d = collectDiff();
   const n = Object.keys(d.paras).length + Object.keys(d.cells).length;
   if (!n) return toast("没有改动");
+  const scrollY = $("#rightScroll").scrollTop;
   const btn = $("#edSave");
-  if (btn) { btn.disabled = true; btn.textContent = "重生成稿…"; }
+  btn.disabled = true; btn.textContent = "重生成稿…";
   try {
     const r = await api("/api/jobs/" + S.cur.id + "/edits", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d)
     });
-    S.editing = false; S.editBlocks = null; S.blocks = null;
     S.cur = r.job;
-    await loadJobs();
-    await loadDocx();
-    toast("已重新生成，累计修订 " + r.count + " 处");
+    await loadEditable();
+    $("#rightScroll").scrollTop = scrollY;
+    renderEditor();
+    toast("已按同一套版式重新生成，累计修订 " + r.count + " 处");
+    loadJobs();
   } catch (e) {
     toast(e.message, true);
-    if (btn) { btn.disabled = false; btn.textContent = "保存修订并重生成稿"; }
+    updateDirty();
   }
 }
 
@@ -937,117 +1069,64 @@ async function resetEdits() {
   if (!confirm("撤销全部人工修订，恢复到 OCR 原稿？")) return;
   try {
     const r = await api("/api/jobs/" + S.cur.id + "/edits/reset", { method: "POST" });
-    S.editing = false; S.editBlocks = null; S.blocks = null;
     S.cur = r.job;
-    await loadJobs();
-    await loadDocx();
+    await loadEditable();
+    renderEditor();
     toast("已恢复 OCR 原稿");
+    loadJobs();
   } catch (e) { toast(e.message, true); }
 }
 
-function loadPages() {
-  const host = $("#pane-pages");
-  if (!host) return;
-  if (!S.pages) { host.innerHTML = '<div class="empty">页数未知</div>'; return; }
-  const thumbs = Array.from({ length: Math.min(S.pages, 200) }, (_, i) =>
-    '<div class="thumb' + (i + 1 === S.page ? " on" : "") + '" data-p="' + (i + 1) + '">' +
-    '<img loading="lazy" src="/api/jobs/' + S.cur.id + "/page/" + (i + 1) + '"></div>').join("");
-  host.innerHTML =
-    '<div class="ovlbar">' +
-      '<label><input type="checkbox" id="ovLine" checked> 文字行</label>' +
-      '<label><input type="checkbox" id="ovTable" checked> 表格框</label>' +
-      '<label><input type="checkbox" id="ovDeco" checked> 装饰层剔除</label>' +
-      '<label><input type="checkbox" id="ovOnly"> 只看异常</label>' +
-      '<span class="lg"><i style="background:#ef5b5b"></i>丢弃(页眉页码)</span>' +
-      '<span class="lg"><i style="background:#eab308"></i>低置信</span>' +
-      '<span class="lg"><i style="background:#22c9a0"></i>表格</span>' +
-      '<span class="lg"><i style="background:#a855f7"></i>水印</span>' +
-      '<span class="lg"><i style="background:#38bdf8"></i>底纹</span>' +
-      '<span class="lg"><i style="background:#f43f5e"></i>印章残字</span>' +
-      '<span class="sm" id="skewTag" style="margin-left:auto;color:#eab308"></span>' +
-    "</div>" +
-    '<div class="pv"><div><div class="full"><div class="pagewrap">' +
-    '<img id="bigPage" src="/api/jobs/' + S.cur.id + "/page/" + S.page + '">' +
-    '<svg id="ovl" preserveAspectRatio="none"></svg></div></div>' +
-    '<div class="pgnav"><button class="btn ghost" id="pvPrev">上一页</button>' +
-    '<input type="text" id="pvNum" value="' + S.page + '"><span class="sm">/ ' + S.pages + '</span>' +
-    '<button class="btn ghost" id="pvNext">下一页</button></div></div>' +
-    '<div class="thumbs" id="thumbs">' + thumbs + "</div></div>";
-  const go = (p) => {
-    p = Math.max(1, Math.min(S.pages, p));
-    S.page = p;
-    $("#bigPage").src = "/api/jobs/" + S.cur.id + "/page/" + p;
-    $("#pvNum").value = p;
-    document.querySelectorAll(".thumb").forEach((t) => t.classList.toggle("on", +t.dataset.p === p));
-    const on = document.querySelector('.thumb[data-p="' + p + '"]');
-    if (on) on.scrollIntoView({ block: "nearest" });
-    drawOverlay();
-  };
-  document.querySelectorAll(".thumb").forEach((t) => t.onclick = () => go(+t.dataset.p));
-  $("#pvPrev").onclick = () => go(S.page - 1);
-  $("#pvNext").onclick = () => go(S.page + 1);
-  $("#pvNum").onchange = (e) => go(+e.target.value || 1);
-  ["ovLine", "ovTable", "ovDeco", "ovOnly"].forEach((id) => { $("#" + id).onchange = drawOverlay; });
-  drawOverlay();
+/* 右栏滚动 → 左栏跟到同一页（读结果时原文自动对齐） */
+function onRightScroll() {
+  if (!S.followOn()) return;
+  if (Date.now() < S.syncLock) return;
+  const box = $("#rightScroll");
+  const top = box.getBoundingClientRect().top + 10;
+  let cur = null;
+  const list = $$("#paper .blk");
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i].getBoundingClientRect();
+    if (r.bottom > top) { cur = list[i]; break; }
+  }
+  if (!cur) return;
+  const p = +cur.dataset.page;
+  if (p && p !== S.page && p <= Math.max(1, S.pages)) markPage(p, true);
 }
 
-/* 识别框叠加：坐标来自底稿 base.json（canonical 300dpi 像素），可直接当 viewBox 用 */
-async function drawOverlay() {
-  const svg = $("#ovl");
-  if (!svg || !S.cur) return;
-  const id = S.cur.id, page = S.page;
-  let d;
-  try { d = await api("/api/jobs/" + id + "/layout/" + page); }
-  catch (e) { svg.innerHTML = ""; return; }
-  if (S.page !== page || S.cur.id !== id) return;   // 翻页太快，丢弃过期响应
-  const showLine = $("#ovLine") && $("#ovLine").checked;
-  const showTable = $("#ovTable") && $("#ovTable").checked;
-  const showDeco = !$("#ovDeco") || $("#ovDeco").checked;
-  const onlyOdd = $("#ovOnly") && $("#ovOnly").checked;
-  svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
-  // 预览图已按 OCR 时的角度摆正（否则叠加层会整体偏），这里说明一声
-  const tag = $("#skewTag");
-  if (tag) tag.textContent = d.skew ? "本页已纠偏 " + d.skew + "°" : "";
-  let h = "";
-  // 装饰层剔除：水印紫 / 浅灰底纹蓝 / 印章残字红，虚线框区别于文字行
-  if (showDeco && d.deco) {
-    const dc = { watermark: "#a855f7", shading: "#38bdf8", seal: "#f43f5e" };
-    d.deco.forEach((r) => {
-      if (!r.box) return;
-      const [x0, y0, x1, y1] = r.box;
-      const col = dc[r.kind] || "#a855f7";
-      const tip = (r.kind || r.why || "deco") + ": " + (r.text || "");
-      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
-        '" height="' + Math.max(1, y1 - y0) + '" fill="' + col + '" fill-opacity="0.12"' +
-        ' stroke="' + col + '" stroke-width="1.4" stroke-dasharray="6 4"' +
-        ' vector-effect="non-scaling-stroke" opacity="0.85"><title>' +
-        String(tip).replace(/[<>&]/g, "") + '</title></rect>';
-    });
-  }
-  if (showTable) {
-    d.tables.forEach((t) => {
-      if (!t.box) return;
-      const [x0, y0, x1, y1] = t.box;
-      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
-        '" height="' + Math.max(1, y1 - y0) + '" fill="none" stroke="#22c9a0" stroke-width="2" ' +
-        'vector-effect="non-scaling-stroke" opacity="0.95"/>';
-    });
-  }
-  if (showLine) {
-    d.lines.forEach((l) => {
-      if (!l.box) return;
-      const [x0, y0, x1, y1] = l.box;
-      const low = l.score != null && l.score < 0.9;
-      if (onlyOdd && !l.dropped && !low) return;
-      const stroke = l.dropped ? "#ef5b5b" : (low ? "#eab308" : "#4f8cff");
-      const w = l.dropped ? 2 : (low ? 1.6 : 1);
-      h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
-        '" height="' + Math.max(1, y1 - y0) + '" fill="' + (l.dropped ? "rgba(239,91,91,.12)" : "none") +
-        '" stroke="' + stroke + '" stroke-width="' + w + '" vector-effect="non-scaling-stroke" opacity="' +
-        (l.dropped ? 0.95 : 0.75) + '"/>';
-    });
-  }
-  svg.innerHTML = h;
+S.followOn = () => { const c = $("#followChk"); return !c || c.checked; };
+
+/* 左右拖动分栏 */
+function bindSplit() {
+  const sp = $("#edSplit"), body = $("#edBody");
+  let dragging = false;
+  const onMove = (e) => {
+    if (!dragging) return;
+    const x = (e.touches ? e.touches[0].clientX : e.clientX);
+    const w = body.getBoundingClientRect().width;
+    const pct = Math.min(72, Math.max(24, (x - body.getBoundingClientRect().left) / w * 100));
+    body.style.setProperty("--lw", pct + "%");
+    if (S.ovOn) drawOverlay(S.page);
+  };
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    sp.classList.remove("on");
+    document.body.style.cursor = "";
+    localStorage.setItem("wc.split", body.style.getPropertyValue("--lw") || "");
+    autoGrowAll();
+    if (S.ovOn) drawOverlay(S.page);
+  };
+  sp.addEventListener("mousedown", (e) => {
+    e.preventDefault(); dragging = true; sp.classList.add("on"); document.body.style.cursor = "col-resize";
+  });
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", stop);
+  sp.addEventListener("touchstart", (e) => { dragging = true; e.preventDefault(); }, { passive: false });
+  window.addEventListener("touchmove", onMove, { passive: true });
+  window.addEventListener("touchend", stop);
+  const saved = localStorage.getItem("wc.split");
+  if (saved) body.style.setProperty("--lw", saved);
 }
 
 /* ---------------- 实时 ---------------- */
@@ -1058,57 +1137,85 @@ function attach() {
   S.es = es;
   es.onmessage = (e) => {
     let ev; try { ev = JSON.parse(e.data); } catch (_) { return; }
-    if (ev.kind === "log") {
-      S.logs.push(ev.text);
-      if (S.logs.length > 1500) S.logs.splice(0, 500);
-      scheduleLog();
-    } else if (ev.kind === "stage") {
-      S.cur.stage = ev.stage; S.cur.progress = ev.progress; paintLive();
-    } else if (ev.kind === "audit") {
-      S.cur.summary = S.cur.summary || {}; S.cur.summary.audit = ev.data;
-      renderDetail();
-    } else if (ev.kind === "verify") {
-      S.cur.summary = S.cur.summary || {}; S.cur.summary.verify = ev.data;
+    // 运行日志不再展示，直接丢弃，避免长任务把内存撑起来
+    if (ev.kind === "log") return;
+    if (ev.kind === "stage") {
+      S.cur.stage = ev.stage; S.cur.progress = ev.progress; renderProgress();
     } else if (ev.kind === "status") {
       S.cur.status = ev.status;
       if (ev.elapsed) S.cur.elapsed = ev.elapsed;
-      if (ev.error) S.cur.error = ev.error;
+      $("#edStatus").textContent = STATUS_TXT[ev.status] || ev.status;
+      $("#edStatus").className = "ed-st " + ev.status;
+      renderProgress();
       if (ev.status !== "running") {
         es.close(); S.es = null;
-        setTimeout(async () => { await loadJobs(); openJob(id); }, 300);
+        setTimeout(async () => { await loadJobs(); openJob(id); }, 350);
       }
     }
   };
   es.onerror = () => { /* 浏览器会自动重连；任务结束后服务端关闭流 */ };
 }
 
-function paintLive() {
-  const j = S.cur;
-  if (!j) return;
-  const pct = j.status === "done" ? 100 : Math.round(j.progress || 0);
-  const st = $("#stageTxt"), pc = $("#pctTxt"), fill = $("#trackFill");
-  if (st) st.textContent = j.stage || "";
-  if (pc) pc.textContent = pct + "%";
-  if (fill) fill.style.width = pct + "%";
-  const steps = $("#steps");
-  if (steps) {
-    const order = ["识别与还原", "交付前自检", "逐行复核"];
-    const cur = order.findIndex((o) => (j.stage || "").indexOf(o) === 0);
-    steps.innerHTML = order.map((s, i) =>
-      '<span class="step' + (i === cur ? " act" : (i < cur ? " ok" : "")) + '">' + s + "</span>").join("");
-  }
-  const card = S.jobs.find((x) => x.id === j.id);
-  if (card) { card.progress = pct; card.stage = j.stage; card.status = j.status; }
-}
-
 /* ---------------- 启动 ---------------- */
 $("#go").onclick = start;
 $("#refresh").onclick = async () => { await loadJobs(); toast("已刷新"); };
+$("#edBack").onclick = closeEditor;
+$("#edSolo").onclick = () => toggleSolo();
+$("#edSave").onclick = saveEdits;
+$("#edReset").onclick = resetEdits;
+$("#edMore").onclick = (e) => {
+  e.stopPropagation();
+  const pop = $("#edPop");
+  pop.classList.toggle("on");
+  if (pop.classList.contains("on")) {
+    const r = $("#edMore").getBoundingClientRect();
+    pop.style.top = "calc(100% + 6px)";
+  }
+};
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".popwrap")) $("#edPop").classList.remove("on");
+});
+$("#ovChk").onchange = (e) => {
+  S.ovOn = e.target.checked;
+  if (S.ovOn) drawOverlay(S.page);
+  else $$(".ovl").forEach((s) => (s.innerHTML = ""));
+};
+$("#zoomSel").onchange = applyZoom;
+$("#followChk").onchange = () => {};
+$("#leftScroll").addEventListener("scroll", () => {
+  clearTimeout(onLeftScroll._h);
+  onLeftScroll._h = setTimeout(onLeftScroll, 90);
+});
+$("#rightScroll").addEventListener("scroll", () => {
+  clearTimeout(onRightScroll._h);
+  onRightScroll._h = setTimeout(onRightScroll, 70);
+});
+// Ctrl/⌘+S 保存修订；\ 切换只看结果
+document.addEventListener("keydown", (e) => {
+  if ($("#editorView").hidden) return;
+  const inField = /^(INPUT|TEXTAREA)$/.test((e.target.tagName || "")) || e.target.isContentEditable;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault();
+    if (!$("#edSave").disabled) saveEdits();
+    return;
+  }
+  if (e.key === "\\" && !inField) { e.preventDefault(); toggleSolo(); }
+  if (e.key === "Escape" && !inField) {
+    if ($("#edSave").disabled || confirm("有未保存的修订，仍要返回任务列表吗？")) closeEditor();
+    else e.preventDefault();
+  }
+});
+window.addEventListener("resize", () => {
+  clearTimeout(window._rz);
+  window._rz = setTimeout(() => { autoGrowAll(); if (S.zoom === "page") applyZoom(); }, 200);
+});
+
 bindDrop();
 bindPaste();
+bindSplit();
 health();
 loadJobs();
-setInterval(() => { if (!S.cur) loadJobs(); }, 4000);
+setInterval(() => { if ($("#editorView").hidden) loadJobs(); }, 5000);
 window.addEventListener("beforeunload", () => { if (S.es) S.es.close(); });
 </script>
 </body>

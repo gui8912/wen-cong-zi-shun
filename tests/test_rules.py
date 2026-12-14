@@ -409,5 +409,51 @@ class TestApplyEdits(unittest.TestCase):
         self.assertIn("共 **1** 处修订", txt)
 
 
+class TestEditableFallback(unittest.TestCase):
+    """旧任务没有 blocks.json 时，从成稿反解编辑源；页码按底稿对齐。
+
+    这两条对应两次真实"在线改字不可用"：旧任务点开直接 409，
+    以及反解出来后所有段都记成第 1 页，导致"右栏读到哪、左栏跟到哪页"失效。
+    """
+
+    def _job(self, with_base=True):
+        import json
+        import types
+        d = tempfile.mkdtemp()
+        blocks = [P.Block(0, "para", "第一章 总则", level=1, page=0),
+                  P.Block(0, "para", "第一页正文甲", level=0, page=0),
+                  P.Block(0, "para", "第二页正文丙", level=0, page=1)]
+        out = os.path.join(d, "out.docx")
+        P.write_output(blocks, out, "docx")
+        base = os.path.join(d, "base.json")
+        if with_base:
+            with open(base, "w", encoding="utf-8") as f:
+                json.dump({"paragraphs": [{"page": 1, "text": "第一章 总则"},
+                                          {"page": 1, "text": "第一页正文甲"},
+                                          {"page": 2, "text": "第二页正文丙"}]},
+                          f, ensure_ascii=False)
+        return types.SimpleNamespace(docx=out, base=base)
+
+    def test_reverse_pages_follow_base(self):
+        import server
+        got = server.Handler._blocks_from_docx(None, self._job())
+        self.assertEqual([b["page"] for b in got], [1, 1, 2])
+        self.assertEqual(got[0]["kind"], "heading")
+        self.assertEqual(got[0]["level"], 1)
+        self.assertEqual(got[1]["kind"], "para")
+
+    def test_reverse_without_base_still_works(self):
+        import server
+        got = server.Handler._blocks_from_docx(None, self._job(with_base=False))
+        self.assertEqual(len(got), 3)
+        self.assertEqual([b["page"] for b in got], [1, 1, 1])
+
+    def test_missing_src_returns_empty(self):
+        import types
+        import server
+        job = types.SimpleNamespace(docx=os.path.join(tempfile.mkdtemp(), "nope.docx"), base="")
+        self.assertEqual(server.Handler._blocks_from_docx(None, job), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

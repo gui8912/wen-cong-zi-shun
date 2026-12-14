@@ -977,7 +977,10 @@ class Handler(BaseHTTPRequestHandler):
         job = JOBS.get(jid)
         if not job:
             return self._err("任务不存在", 404)
-        cache = os.path.join(job.dir, "pages", f"p{page:03d}.png")
+        # 左栏是对照用的主视图，要经得起放大看小字：132dpi（A4 约 1090×1540）。
+        # 缓存名带 dpi，改清晰度不会拿到旧的低清图。
+        dpi = 132
+        cache = os.path.join(job.dir, "pages", f"p{page:03d}@{dpi}.png")
         if not os.path.isfile(cache):
             os.makedirs(os.path.dirname(cache), exist_ok=True)
             try:
@@ -985,7 +988,7 @@ class Handler(BaseHTTPRequestHandler):
                 with fitz.open(job.pdf_path) as doc:
                     if page < 1 or page > doc.page_count:
                         return self._err("页码越界", 404)
-                    pix = doc[page - 1].get_pixmap(dpi=110)
+                    pix = doc[page - 1].get_pixmap(dpi=dpi)
                     ang = self._skew_of(job, page)
                     if not ang or not self._save_rotated(pix, cache, ang):
                         pix.save(cache)
@@ -1056,11 +1059,27 @@ class Handler(BaseHTTPRequestHandler):
                            "lines": lines, "tables": tables, "deco": deco})
 
     def _editable(self, job):
-        """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。"""
+        """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。
+
+        text/rows 回的是「OCR 原稿 + 已有人工修订」的合并态，orig/orig_rows 才是
+        原始块。这样改完保存再进来，看到的是改后的字，不是被冲掉的原文；
+        前端拿 orig 做 diff，提交的仍是相对 blocks.json 的差异。
+        """
         if not job:
             return self._err("任务不存在", 404)
         if not os.path.isfile(job.blocks):
-            return self._err("该任务没有 blocks.json（旧版任务），请重跑一次", 409)
+            # 旧版任务没有 blocks.json：从已生成的 docx 反解一份，让老任务也能改字，
+            # 而不是把人赶去重跑一遍 OCR（用户视角那是"功能坏了"）。
+            blocks = self._blocks_from_docx(job)
+            if not blocks:
+                return self._err("成稿尚未生成，暂时无法改字", 409)
+            try:
+                os.makedirs(os.path.dirname(job.blocks) or ".", exist_ok=True)
+                with open(job.blocks, "w", encoding="utf-8") as f:
+                    json.dump(blocks, f, ensure_ascii=False, indent=1)
+                job.log("编辑源缺失，已从成稿反解 blocks.json（老任务可直接改字）")
+            except Exception as e:
+                return self._err(f"生成编辑源失败: {e}", 500)
         try:
             with open(job.blocks, encoding="utf-8") as f:
                 blocks = json.load(f)
@@ -1072,19 +1091,99 @@ class Handler(BaseHTTPRequestHandler):
                 edits = json.load(f) or edits
         except Exception:
             pass
+        ep = edits.get("paras") or {}
+        ec = edits.get("cells") or {}
         out = []
         for i, b in enumerate(blocks):
             if b.get("kind") in ("para", "heading"):
+                raw = b.get("text") or ""
                 out.append({"i": i, "kind": "h" if b.get("level") else "p",
-                            "text": b.get("text") or "", "level": b.get("level") or 0,
+                            "text": ep.get(str(i), raw), "orig": raw,
+                            "level": b.get("level") or 0,
                             "page": b.get("page") or 1,
-                            "edited": str(i) in (edits.get("paras") or {})})
+                            "edited": str(i) in ep})
             elif b.get("kind") == "table":
-                out.append({"i": i, "kind": "table", "rows": b.get("rows") or [],
-                            "page": b.get("page") or 1, "text": ""})
+                raw_rows = b.get("rows") or []
+                rows = []
+                for r, row in enumerate(raw_rows):
+                    rows.append([ec.get(f"{i}:{r}:{c}", cell) if isinstance(cell, str) else cell
+                                 for c, cell in enumerate(row)])
+                out.append({"i": i, "kind": "table", "rows": rows, "orig_rows": raw_rows,
+                            "page": b.get("page") or 1, "text": "",
+                            "edited": any(k.startswith(f"{i}:") for k in ec)})
         return self._json({"ok": True, "blocks": out, "edits": edits,
                            "count": _edits_count(job.edits),
+                           "pages": job.pages,
                            "ocr_copy": os.path.isfile(job.ocr_copy)})
+
+    def _blocks_from_docx(self, job):
+        """把已生成的 docx 反解成块序列（旧任务的编辑源兜底）。
+
+        docx 本身不带页码，但底稿 base.json 的 paragraphs 逐段记了页号；
+        按文本顺序对齐一遍就能把页码还给每个块——没有页码，"右栏读到哪里、
+        左栏跟到哪页"这条对照链就断了。
+        """
+        if not job or not os.path.isfile(job.docx):
+            return []
+        try:
+            from docx import Document
+            from docx.table import Table
+            from docx.text.paragraph import Paragraph
+        except Exception:
+            return []
+        try:
+            doc = Document(job.docx)
+        except Exception:
+            return []
+
+        src_paras = []
+        try:
+            with open(job.base, encoding="utf-8") as f:
+                src_paras = json.load(f).get("paragraphs") or []
+        except Exception:
+            src_paras = []
+
+        def norm(s):
+            return re.sub(r"\s+", "", s or "")
+
+        cursor, last_page = 0, 1
+        out = []
+        for child in doc.element.body.iterchildren():
+            tag = child.tag.split("}")[-1]
+            if tag == "p":
+                p = Paragraph(child, doc)
+                txt = (p.text or "").strip()
+                if not txt:
+                    continue
+                # 段落顺序与底稿基本一致，给一个 12 条的滑动窗口容忍个别增删
+                page = last_page
+                n = norm(txt)
+                for k in range(cursor, min(len(src_paras), cursor + 12)):
+                    t = norm(src_paras[k].get("text"))
+                    if not t or not n:
+                        continue
+                    a, b = n[:16], t[:16]
+                    if a == b or a in t or b in n:
+                        page = int(src_paras[k].get("page") or last_page)
+                        cursor = k + 1
+                        break
+                last_page = page
+                style = p.style.name or ""
+                low = style.lower()
+                if "heading" in low or "标题" in style:
+                    m = re.search(r"(\d+)", style)
+                    lvl = max(1, min(4, int(m.group(1)) if m else 1))
+                    out.append({"kind": "heading", "text": txt, "level": lvl,
+                                "rows": [], "page": page, "img": ""})
+                else:
+                    out.append({"kind": "para", "text": txt, "level": 0,
+                                "rows": [], "page": page, "img": ""})
+            elif tag == "tbl":
+                t = Table(child, doc)
+                rows = [[c.text.strip() for c in r.cells] for r in t.rows]
+                out.append({"kind": "table", "text": "", "level": 0,
+                            "rows": rows, "page": last_page, "img": ""})
+        return out
 
     def _rebuild(self, job, body) -> str:
         """把 edits 落到成稿。返回错误串（空串=成功）。"""
