@@ -401,6 +401,7 @@
       <h2>任务</h2><span class="count" id="jobCount"></span>
       <div class="grow"></div>
       <button class="btn ghost sm" id="refresh">刷新</button>
+      <button class="btn danger sm" id="clearAll" hidden title="删除全部任务记录与产物文件">清空</button>
     </div>
     <div id="jobs"></div>
   </main>
@@ -662,6 +663,9 @@ const STATUS_TXT = { queued: "排队", running: "转换中", done: "完成", err
 function renderJobs() {
   const host = $("#jobs");
   $("#jobCount").textContent = S.jobs.length ? S.jobs.length + " 项" : "";
+  // 没有任务时把"清空"收起来，免得点了个寂寞
+  const ca = $("#clearAll");
+  if (ca) { ca.hidden = !S.jobs.length; ca.title = "删除全部 " + S.jobs.length + " 个任务的记录与产物文件"; }
   if (!S.jobs.length) {
     host.innerHTML = '<div class="empty">还没有任务<br>从左侧选一个 PDF 开始</div>';
     return;
@@ -1308,6 +1312,31 @@ function attach() {
 /* ---------------- 启动 ---------------- */
 $("#go").onclick = start;
 $("#refresh").onclick = async () => { await loadJobs(); toast("已刷新"); };
+$("#clearAll").onclick = async () => {
+  const list = S.jobs.slice();
+  if (!list.length) return toast("没有任务可清空");
+  const busy = list.filter((j) => j.status === "running" || j.status === "queued").length;
+  const msg =
+    "要清空全部 " + list.length + " 个任务吗？\n\n" +
+    "会删掉 work/ 下每个任务的 PDF、成稿、修订记录、缓存，删了找不回来。\n" +
+    (busy ? "其中 " + busy + " 个还在跑，会先中止，这一轮不删——等它停下再清一次。\n" : "") +
+    "已经下载到电脑里的文件不受影响。";
+  if (!confirm(msg)) return;
+  const btn = $("#clearAll");
+  btn.disabled = true; btn.textContent = "清空中…";
+  try {
+    const r = await api("/api/jobs", { method: "DELETE" });
+    await loadJobs();
+    let tip = "已清空 " + r.deleted + " 个任务";
+    if (r.kept && r.kept.length) tip += "，" + r.kept.length + " 个在跑已中止，稍后再清一次";
+    if (r.failed && r.failed.length) tip += "，" + r.failed.length + " 个没删掉";
+    toast(tip, !!(r.failed && r.failed.length));
+  } catch (e) {
+    toast("清空失败：" + e.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = "清空";
+  }
+};
 $("#edBack").onclick = closeEditor;
 $("#edSolo").onclick = () => toggleSolo();
 $("#edSave").onclick = saveEdits;

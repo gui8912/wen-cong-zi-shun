@@ -13,6 +13,9 @@ work/
 # 测试样本 PDF
 *.pdf
 
+# 工作台预览生成的旁注文件
+*.miora
+
 # 编辑器 / 系统
 .vscode/
 .idea/

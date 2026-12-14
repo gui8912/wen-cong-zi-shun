@@ -37,7 +37,9 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(APP_DIR)
 SCRIPTS = os.path.join(SKILL_DIR, "scripts")
 WEB_DIR = os.path.join(APP_DIR, "web")
-WORK_DIR = os.path.join(SKILL_DIR, "work")
+# PDF2WORD_WORK_DIR 可把任务目录挪走（多套任务分开、或跑隔离测试用），
+# 默认仍是项目内 work/；清空任务只在这个目录的直接子目录里动手。
+WORK_DIR = os.environ.get("PDF2WORD_WORK_DIR") or os.path.join(SKILL_DIR, "work")
 UPLOAD_DIR = os.path.join(WORK_DIR, "_uploads")
 RESULT_CACHE = os.path.join(WORK_DIR, "_resultcache")  # 内容寻址：同文件同参数跨任务复用
 
@@ -743,6 +745,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(f"服务端错误: {e}", 500)
 
     # -- POST -------------------------------------------------------- #
+    # -- DELETE ------------------------------------------------------- #
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        path = unquote(u.path)
+        try:
+            if path != "/api/jobs":
+                return self._err("未找到", 404)
+            return self._json(clear_jobs())
+        except Exception as e:
+            traceback.print_exc()
+            return self._err(f"清空失败: {e}", 500)
+
     def do_POST(self):
         u = urlparse(self.path)
         path, qs = unquote(u.path), parse_qs(u.query)
@@ -1300,6 +1314,46 @@ class Handler(BaseHTTPRequestHandler):
                 buf.append({"kind": "table", "rows": rows})
         blocks = buf
         return self._json({"ok": True, "blocks": blocks, "count": len(blocks)})
+
+
+# --------------------------------------------------------------------------- #
+# 清空任务
+# --------------------------------------------------------------------------- #
+def clear_jobs() -> dict:
+    """删掉 work/<8位id>/ 下的全部产物，返回 {ok, deleted, kept, failed, left}。
+
+    两条硬约束，宁可少删不可错删：
+    1. 只删 WORK_DIR 的**直接子目录**、名字是 8 位十六进制、目录内有 job.json——
+       与 _load_existing 的识别口径完全一致，别的目录（_uploads、_resultcache、
+       用户自己丢进来的东西）一律不碰；
+    2. running / queued 的先取消、这一轮不删（子进程可能还占着文件句柄），
+       让用户等它落定再清一次，比删一半留个残局好。
+    """
+    import shutil
+    with JOBS_LOCK:
+        jobs = list(JOBS.values())
+    deleted, kept, failed = [], [], []
+    for j in jobs:
+        if j.status in ("running", "queued"):
+            j.cancel()
+            kept.append(j.id)
+            continue
+        d = os.path.abspath(j.dir)
+        if not (re.match(r"^[0-9a-f]{8}$", os.path.basename(d))
+                and os.path.dirname(d) == os.path.abspath(WORK_DIR)
+                and os.path.isfile(os.path.join(d, "job.json"))):
+            failed.append(os.path.basename(d))
+            continue
+        try:
+            shutil.rmtree(d)
+        except Exception as e:
+            failed.append(f"{os.path.basename(d)}: {e}")
+            continue
+        deleted.append(j.id)
+        with JOBS_LOCK:
+            JOBS.pop(j.id, None)
+    return {"ok": True, "deleted": len(deleted), "kept": kept,
+            "failed": failed, "left": len(JOBS)}
 
 
 # --------------------------------------------------------------------------- #

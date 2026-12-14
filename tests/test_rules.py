@@ -485,5 +485,91 @@ class TestPaperTheme(unittest.TestCase):
         self.assertIn("flex:1 0 auto", self.html)
 
 
+class TestClearJobs(unittest.TestCase):
+    """首页「清空」：只删真任务目录，跑着的先取消不删，目录外的绝不碰。"""
+
+    def setUp(self):
+        import shutil
+        import server
+        self.shutil = shutil
+        self.server = server
+        self.tmp = tempfile.mkdtemp()
+        self._work, self._jobs = server.WORK_DIR, dict(server.JOBS)
+        server.WORK_DIR = self.tmp
+        server.JOBS.clear()
+
+    def tearDown(self):
+        self.server.WORK_DIR = self._work
+        self.server.JOBS.clear()
+        self.server.JOBS.update(self._jobs)
+        self.shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _mk(self, jid, status="done"):
+        pdf = os.path.join(self.tmp, jid + ".pdf")
+        with open(pdf, "wb") as f:
+            f.write(b"%PDF-1.4")
+        j = self.server.Job(jid, jid + ".pdf", pdf, {})
+        j.status = status
+        j.save()                      # 真任务落盘后一定有 job.json，删除守卫以此为准
+        with self.server.JOBS_LOCK:
+            self.server.JOBS[jid] = j
+        return j
+
+    def test_deletes_only_real_jobs(self):
+        a = self._mk("aaaa1111")
+        b = self._mk("bbbb2222")
+        # 不是任务的东西：没有 job.json 的目录、下划线目录、散文件
+        os.makedirs(os.path.join(self.tmp, "cccc3333"))
+        os.makedirs(os.path.join(self.tmp, "_uploads"))
+        open(os.path.join(self.tmp, "notes.txt"), "w").write("x")
+
+        r = self.server.clear_jobs()
+
+        self.assertEqual(r["deleted"], 2)
+        self.assertFalse(os.path.isdir(a.dir))
+        self.assertFalse(os.path.isdir(b.dir))
+        for name in ("cccc3333", "_uploads"):
+            self.assertTrue(os.path.isdir(os.path.join(self.tmp, name)), name)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "notes.txt")))
+        self.assertEqual(len(self.server.JOBS), 0)
+
+    def test_running_is_canceled_not_deleted(self):
+        j = self._mk("dddd4444", status="running")
+        r = self.server.clear_jobs()
+        self.assertEqual(r["deleted"], 0)
+        self.assertEqual(r["kept"], ["dddd4444"])
+        self.assertTrue(os.path.isdir(j.dir))
+        self.assertTrue(j.cancel_flag)
+        self.assertEqual(j.status, "running")   # 由子进程收尾，这里不谎报
+        self.assertIn("dddd4444", self.server.JOBS)
+
+    def test_dir_outside_workdir_is_refused(self):
+        j = self._mk("eeee5555")
+        outside = tempfile.mkdtemp()
+        try:
+            open(os.path.join(outside, "job.json"), "w").write("{}")
+            j.dir = outside                       # 伪造：指向 work 之外
+            r = self.server.clear_jobs()
+            self.assertEqual(r["deleted"], 0)
+            self.assertEqual(r["failed"], [os.path.basename(outside)])
+            self.assertTrue(os.path.isdir(outside))
+        finally:
+            self.shutil.rmtree(outside, ignore_errors=True)
+
+    def test_dir_without_job_json_is_refused(self):
+        j = self._mk("11112222")
+        os.remove(os.path.join(j.dir, "job.json"))
+        r = self.server.clear_jobs()
+        self.assertEqual(r["deleted"], 0)
+        self.assertEqual(r["failed"], ["11112222"])
+        self.assertTrue(os.path.isdir(j.dir))
+
+    def test_second_clear_is_noop(self):
+        self._mk("ffff6666")
+        self.assertEqual(self.server.clear_jobs()["deleted"], 1)
+        r = self.server.clear_jobs()
+        self.assertEqual((r["deleted"], r["kept"], r["failed"]), (0, [], []))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
