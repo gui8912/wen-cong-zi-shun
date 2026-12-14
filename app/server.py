@@ -23,6 +23,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -2238,12 +2239,49 @@ def _load_existing():
             continue
 
 
+def _port_busy(host: str, port: int, timeout: float = 0.35) -> bool:
+    """端口上是否已经有人在服务。
+
+    必须有这道检查：`ThreadingHTTPServer.allow_reuse_address` 默认是 1（Windows 的
+    SO_REUSEADDR），**两个进程能同时绑同一个端口**，请求随机落到其中一个——
+    表现就是"改了代码没生效"和"后台启动跑了几分钟才退出 1"，都不像端口冲突。
+    所以宁可先探一下，别让它悄悄分成两个服务。
+    """
+    try:
+        with socket.create_connection((host or "127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _port_owner(port: int) -> str:
+    """占用端口的 PID（只为把话说清楚）；拿不到就返回空串。"""
+    try:
+        import subprocess
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                             timeout=6, errors="ignore").stdout
+        for line in out.splitlines():
+            if f":{port} " in line and "LISTENING" in line.upper():
+                return (line.split() or [""])[-1]
+    except Exception:
+        pass
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser(description="PDF→Word 本地工作台")
     ap.add_argument("--port", type=int, default=9800)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--open", action="store_true", help="启动后打开浏览器")
     args = ap.parse_args()
+
+    if _port_busy(args.host, args.port):
+        pid = _port_owner(args.port)
+        print(f"端口 {args.port} 上已经有工作台在跑"
+              + (f"（PID {pid}）" if pid else "") + "。")
+        print("直接用那个，或先停掉它再启：")
+        print(f'  taskkill //PID {pid or "<PID>"} //F')
+        return 2
 
     _load_existing()
     _load_layouts()

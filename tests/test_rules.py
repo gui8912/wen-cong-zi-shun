@@ -1978,6 +1978,54 @@ class TestIssueFolds(unittest.TestCase):
         self.assertIn('"Cache-Control", "no-store, must-revalidate"', src)
 
 
+class TestPortGuard(unittest.TestCase):
+    """启动前必须探端口：allow_reuse_address 会让两个进程同时绑同一端口。
+
+    那种情形下请求随机落到其中一个，表现是"改了代码没生效"，
+    或者后台命令跑了几分钟才退出 1，都不像端口冲突——所以宁可先探再启。
+    """
+
+    def test_busy_port_detected(self):
+        import socket
+        import server
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        self.assertTrue(server._port_busy("127.0.0.1", port))
+
+    def test_free_port_not_reported_busy(self):
+        import socket
+        import server
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()                      # 放开后应判为空闲
+        self.assertFalse(server._port_busy("127.0.0.1", port))
+
+    def test_main_exits_with_hint_when_busy(self):
+        import contextlib
+        import io
+        import socket
+        import server
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        buf = io.StringIO()
+        argv = sys.argv[:]
+        sys.argv = ["server.py", "--port", str(port)]
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = server.main()
+        finally:
+            sys.argv = argv
+        self.assertEqual(rc, 2)
+        self.assertIn("已经有工作台在跑", buf.getvalue())
+
+
 class TestQualityApi(unittest.TestCase):
     """体检要落盘、单页重查要并回整篇、坏文件不能把任务带崩。"""
 
