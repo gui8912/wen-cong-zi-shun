@@ -162,6 +162,39 @@ def _child_env() -> dict:
     return env
 
 
+# 区域重识别用的常驻 OCR 进程：模型加载要两秒多，每点一次"重识别"都重载一遍
+# 等于把最常见的操作做成最慢的操作。这里拉起来一直养着，请求走 stdin/stdout。
+_OCR_PROC = None
+_OCR_PLOCK = threading.Lock()
+
+
+def _ocr_call(req: dict) -> dict:
+    """向常驻区域识别进程发一条请求，拿回一条 JSON。异常时杀掉进程下次重建。"""
+    global _OCR_PROC
+    with _OCR_PLOCK:
+        try:
+            if _OCR_PROC is None or _OCR_PROC.poll() is not None:
+                _OCR_PROC = subprocess.Popen(
+                    [_py(), os.path.join(SCRIPTS, "ocr_region.py"), "--serve"],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                    env=_child_env())
+            _OCR_PROC.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            _OCR_PROC.stdin.flush()
+            line = _OCR_PROC.stdout.readline()
+            if not line:
+                raise RuntimeError("识别进程已退出（可再试一次）")
+            return json.loads(line)
+        except Exception:
+            try:
+                if _OCR_PROC is not None:
+                    _OCR_PROC.kill()
+            except Exception:
+                pass
+            _OCR_PROC = None
+            raise
+
+
 def _safe_name(name: str) -> str:
     name = os.path.basename(name or "input.pdf")
     name = re.sub(r'[\\/:*?"<>|]+', "_", name).strip() or "input.pdf"
@@ -807,6 +840,12 @@ class Handler(BaseHTTPRequestHandler):
                 job.save()
                 submit(job)
                 return self._json({"ok": True, "job": job.snapshot()})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/ocr-region$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                return self._ocr_region(job, _read_json(self))
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/edits$", path)
             if m:
                 job = JOBS.get(m.group(1))
@@ -1072,9 +1111,44 @@ class Handler(BaseHTTPRequestHandler):
                            "skew": self._skew_of(job, page),
                            "lines": lines, "tables": tables, "deco": deco})
 
+    # -- 区域重识别（P1-3）：框选一块，只识别框内 ---------------------- #
+    def _ocr_region(self, job, body):
+        """只重识别前端圈出来的框（坐标 = canonical 300dpi，和左栏叠加层同一套）。
+
+        识别结果不落盘、不改成稿：前端自己决定是把这段文字替换进某个段落、
+        还是显示出来让人复制。这样"看一下框里到底是什么"永远不产生副作用。
+        """
+        if not job:
+            return self._err("任务不存在", 404)
+        if not os.path.isfile(job.base):
+            return self._err("底稿还没生成，等转换完成再框选", 409)
+        page = int(body.get("page") or 0)
+        if page < 1:
+            return self._err("页码无效", 400)
+        clean = []
+        for b in (body.get("boxes") or [])[:40]:
+            try:
+                x0, y0, x1, y1 = (float(v) for v in b)
+            except (TypeError, ValueError):
+                continue
+            if x1 - x0 < 4 or y1 - y0 < 4:
+                continue
+            clean.append([round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
+        if not clean:
+            return self._err("没有有效的识别框", 400)
+        req = {"pdf": job.pdf_path, "page": page,
+               "dpi": int(body.get("dpi") or 420),
+               "skew": self._skew_of(job, page), "boxes": clean}
+        try:
+            r = _ocr_call(req)
+        except Exception as e:
+            return self._err(f"重识别失败: {e}", 500)
+        if not r.get("ok"):
+            return self._err(r.get("error") or "重识别失败", 400)
+        return self._json(r)
+
     def _editable(self, job):
         """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。
-
         text/rows 回的是「OCR 原稿 + 已有人工修订」的合并态，orig/orig_rows 才是
         原始块。这样改完保存再进来，看到的是改后的字，不是被冲掉的原文；
         前端拿 orig 做 diff，提交的仍是相对 blocks.json 的差异。

@@ -8,6 +8,7 @@
 结果级缓存签名与模型目录解析。每条断言都对应一次真实缺陷或声称功能。
 """
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -483,6 +484,138 @@ class TestPaperTheme(unittest.TestCase):
         # 右栏纵向 flex + 纸张 flex:1，短文档时不留黑边
         self.assertIn("#rightScroll{padding:0;display:flex;flex-direction:column}", self.html)
         self.assertIn("flex:1 0 auto", self.html)
+
+
+class TestOcrRegion(unittest.TestCase):
+    """框选重识别：坐标是 canonical 300dpi，错一点就圈到隔壁行，必须有回归。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import ocr_region
+        cls.R = ocr_region
+
+    def test_boxes_accept_str_and_list(self):
+        a = self.R._parse_boxes("10,20,30,40|5,6,7,8")
+        b = self.R._parse_boxes([[10, 20, 30, 40], [5, 6, 7, 8]])
+        self.assertEqual(a, b)
+        self.assertEqual(a[0], [10.0, 20.0, 30.0, 40.0])
+
+    def test_boxes_normalise_reversed(self):
+        # 从左下往右上拖出来的框，坐标是反的，不能直接当宽高用
+        self.assertEqual(self.R._parse_boxes("30,40,10,20"), [[10.0, 20.0, 30.0, 40.0]])
+
+    def test_bad_box_raises(self):
+        with self.assertRaises(ValueError):
+            self.R._parse_boxes("1,2,3")
+
+    def test_lines_sorted_reading_order(self):
+        # 同一框里选到两行时，不能因为识别返回顺序就把上下句颠倒
+        items = [{"box": [0, 100, 50, 120], "text": "下"},
+                 {"box": [0, 10, 50, 30], "text": "上"}]
+        self.assertEqual([x["text"] for x in self.R._sort_lines(items)], ["上", "下"])
+
+    def test_missing_file_fails_fast(self):
+        r = self.R.run("no/such/file.pdf", 1, [[0, 0, 10, 10]])
+        self.assertFalse(r["ok"])
+        self.assertIn("不存在", r["error"])
+
+    def test_page_out_of_range_fails_before_engine(self):
+        # 页码越界要在加载模型之前就返回，否则一次误点要等两秒
+        import fitz
+        tmp = tempfile.mkdtemp()
+        try:
+            p = os.path.join(tmp, "one.pdf")
+            with fitz.open() as d:
+                d.new_page()
+                d.save(p)
+            calls = []
+            old = self.R._engine
+            self.R._engine = lambda: calls.append(1)
+            try:
+                r = self.R.run(p, 9, [[0, 0, 10, 10]])
+            finally:
+                self.R._engine = old
+            self.assertFalse(r["ok"])
+            self.assertIn("越界", r["error"])
+            self.assertEqual(calls, [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_serve_keeps_stdout_clean(self):
+        """常驻模式 stdout 是协议通道：引擎日志/警告混进来就会解析失败。"""
+        import io
+        import json as J
+        old_run, old_engine, old_out, old_in = self.R.run, self.R._engine, self.R._REAL_OUT, sys.stdin
+        buf = io.StringIO()
+        self.R._engine = lambda: None
+        self.R.run = lambda pdf, page, boxes, **kw: {
+            "ok": True, "page": page, "items": [{"box": boxes[0], "text": "识别结果"}]}
+        self.R._REAL_OUT = buf
+        sys.stdin = io.StringIO('{"pdf":"a.pdf","page":1,"boxes":[[1,2,3,4]]}\nnot-json\n')
+        try:
+            self.R.serve()
+        finally:
+            self.R.run, self.R._engine, self.R._REAL_OUT, sys.stdin = old_run, old_engine, old_out, old_in
+        lines = [l for l in buf.getvalue().splitlines() if l.strip()]
+        self.assertEqual(len(lines), 2)
+        for l in lines:
+            obj = J.loads(l)          # 每一行都必须是能解析的 JSON
+            self.assertIn("ok", obj)
+        self.assertEqual(J.loads(lines[0])["items"][0]["text"], "识别结果")
+
+    def test_enhance_upscales_small_crop(self):
+        img = np.full((24, 200, 3), 255, dtype=np.uint8)
+        out, k = self.R._enhance(img, min_h=96)
+        self.assertGreater(k, 1.0)
+        self.assertGreaterEqual(out.shape[0], 90)
+        # 大图不动：放大只解决"字太小"，不是无脑插值
+        big = np.full((300, 200, 3), 255, dtype=np.uint8)
+        out2, k2 = self.R._enhance(big, min_h=96)
+        self.assertEqual((k2, out2.shape), (1.0, big.shape))
+
+    def test_endpoint_requires_base_json(self):
+        """没有底稿时框选无从换算坐标，必须当场拒绝，而不是识别出一堆错位文字。"""
+        import server
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        h = FakeH()
+        job = type("J", (), {"base": os.path.join(ROOT, "no_such_base.json")})()
+        out = server.Handler._ocr_region(h, job, {"page": 1, "boxes": [[0, 0, 10, 10]]})
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], 409)
+        # 空框也要拒
+        out2 = server.Handler._ocr_region(h, job, {"page": 1, "boxes": []})
+        self.assertFalse(out2["ok"])
+
+    def test_frontend_wiring(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        # 端点
+        self.assertIn("/ocr-region", html)
+        # 框的键带页前缀：同一 "l3" 在不同页是两个框
+        self.assertIn('function ovKey(page, base) { return "p" + page + ":" + base; }', html)
+        # 拖 / 缩放 / 新圈
+        for fn in ("function ovOnDown", "function ovOnMove", "function ovOnUp",
+                   "function spliceByNeedle", "function findBlockForText", "function ovReocr"):
+            self.assertIn(fn, html)
+        # [hidden] 必须真的隐藏（.ov-bar/.ov-res 有 display:flex，会盖掉 UA 的规则）
+        self.assertIn(".ov-bar[hidden],.ov-res[hidden]{display:none}", html)
+        # 每页按自己的宽高比撑开，否则混合尺寸的材料后面几页框会整体错位
+        self.assertIn('setProperty("--pg-ar"', html)
+        self.assertIn('addEventListener("load"', html)
+        # 回车型 = 重识别，Esc 先撤选择
+        self.assertIn('e.key === "Enter"', html)
+        self.assertIn("ovReocr();", html)
 
 
 class TestClearJobs(unittest.TestCase):

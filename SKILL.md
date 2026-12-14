@@ -68,7 +68,7 @@ app\start.cmd                 双击即可，默认 http://127.0.0.1:9800/
 - 端口 9800（与 ego 的 9500 错开）。服务是 `app/server.py`，**HTTP 层纯 Python 标准库**，不装 fastapi/flask，离线可用；但预览/版面叠加/成稿对照要用 `pymupdf`/`python-docx`，所以要用装齐依赖的解释器启动。
 - 每个任务独占 `work/<任务id>/`：`out.docx`、`自检报告.md`、`存疑清单.md`、`base.json`；**中间文件不再散落在工作目录**，界面上只暴露成稿与两份报告。
 - 参数与 CLI 等价（DPI、表格模式、整页表格页、无线表、快 OCR、**低置信页自动重跑**、复核 auto/all/off）；`复核 auto` = 只挑低置信页 + 含表页，别再默认全量。
-- **识别框叠加**移到左栏做开关（默认关）：丢弃行红框、低置信黄框、表格绿框、正文蓝框；纠过偏的页角上标「已纠偏 X°」——判错页先勾这个，比翻日志快。
+- **识别框**（左栏开关，默认关）：丢弃行红框、低置信黄框、表格绿框、正文蓝框；纠过偏的页角上标「已纠偏 X°」。框不是只能看——**点选中（八手柄）、拖动移位、拖角改大小、空白处拖出新框**，Shift/Ctrl 点加选；选中后点「重识别选中」或**直接回车型**、**双击单框**，只按这几块 420dpi 重新识别（常驻 OCR 进程，0.4s 级），结果用底稿该行原文定位右栏段落，**只替换那一行**；定位不上或该段已被手改，就落到左下结果面板可复制，绝不覆盖。框的位置按页存 `localStorage`，重开还在；每页按自己的宽高比撑开，混合尺寸截图不再整体错位。
 - 任务历史写在 `work/<id>/job.json`，重启服务后列表还在；可"按新参数重跑"（会带上页级缓存，已跑过的页不重算）、"打开所在文件夹"。
 
 ### 方式 B · CLI（批处理、自动化、调试）
@@ -292,12 +292,13 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/md_out.py`：Markdown 出口（与 Word 共用同一份 Block 列表：标题层级、GFM 表格转义、插图相对路径）
 - `scripts/xlsx_out.py`：表格导 xlsx（纯标准库写 OOXML；一张表一个 sheet、表头加粗、首行冻结、长编号强制文本）
 - `scripts/apply_edits.py`：按 blocks.json + edits.json 重印成稿并出修订记录（在线改字的后端）
+- `scripts/ocr_region.py`：框选区域重识别（`--serve` 常驻模式给工作台用；单裁单识，坐标 canonical 300dpi，不上传）
 - `scripts/img_to_pdf.py`：粘贴的多张截图合成一个多页 PDF（每页尺寸按 300DPI 还原原始像素，不缩放）
 - `scripts/para_rules.py`：断行重排判据（禁行首标点、标题/落款保护、强弱终止标点、西文边界、跨页续段、不可见字符与中文夹空格清理）
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核
-- `tests/test_rules.py`：可复现的规则级回归（39 条断言，不跑 OCR）；改版式、断行、输出格式或纠偏参数后先跑 `python tests\test_rules.py`
+- `tests/test_rules.py`：可复现的规则级回归（58 条断言，不跑 OCR）；改版式、断行、输出格式或纠偏参数后先跑 `python tests\test_rules.py`
 - `references/workflow.md`：算法、踩坑、借鉴来源与许可证、API 速查、实测结果
 
 高精度档：

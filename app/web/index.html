@@ -161,6 +161,7 @@
 
   .ed-body{flex:1;display:grid;grid-template-columns:var(--lw,50%) 6px minmax(0,1fr);min-height:0}
   .ed-left,.ed-right{display:flex;flex-direction:column;min-width:0;min-height:0}
+  .ed-left{position:relative}
   .ed-right{background:var(--pp-out,#0a0d12)}
   /* 只看结果：左栏整列收掉，右侧吃满整个窗口 */
   .ed.solo .ed-body{grid-template-columns:minmax(0,1fr)}
@@ -221,6 +222,55 @@
   .pgwrap .skewtag{
     position:absolute;top:6px;right:6px;font-size:10.5px;color:#eab308;background:#1b1710cc;
     border:1px solid #3d3218;border-radius:5px;padding:1px 6px;
+  }
+
+  /* 识别框：能点、能拖、能改大小；选中后只识别这几块 */
+  .pgwrap .ovl{pointer-events:none}
+  .pgwrap .ovl.act{pointer-events:auto;cursor:crosshair;touch-action:none}
+  .ovl .ovb{
+    fill:none;stroke:var(--pp-ov,#4f8cff);stroke-width:1.2;opacity:.62;
+    vector-effect:non-scaling-stroke;pointer-events:all;cursor:move;
+  }
+  .ovl .ovb.low{stroke:#eab308;opacity:.8}
+  .ovl .ovb.dropped{stroke:#ef5b5b;fill:rgba(239,91,91,.10);opacity:.85;stroke-dasharray:4 3}
+  .ovl .ovb.fresh{stroke:#22c9a0;stroke-dasharray:5 3}
+  .ovl .ovb:hover{opacity:1;stroke-width:2}
+  .ovl .ovb.sel{stroke:#22c9a0;stroke-width:2.2;opacity:1;fill:rgba(34,201,160,.12);stroke-dasharray:none}
+  .ovl .ovt{
+    fill:none;stroke:var(--pp-ov-t,#22c9a0);stroke-width:1;opacity:.5;
+    stroke-dasharray:6 4;vector-effect:non-scaling-stroke;pointer-events:none;
+  }
+  .ovl .hd{fill:#22c9a0;stroke:#0d1117;stroke-width:1;vector-effect:non-scaling-stroke;pointer-events:all}
+  .ovl .hd[data-h="nw"],.ovl .hd[data-h="se"]{cursor:nwse-resize}
+  .ovl .hd[data-h="ne"],.ovl .hd[data-h="sw"]{cursor:nesw-resize}
+  .ovl .hd[data-h="n"],.ovl .hd[data-h="s"]{cursor:ns-resize}
+  .ovl .hd[data-h="e"],.ovl .hd[data-h="w"]{cursor:ew-resize}
+
+  /* 框选工具栏与结果面板 */
+  .ov-bar{
+    flex:none;display:flex;align-items:center;gap:7px;padding:5px 10px;
+    border-bottom:1px solid var(--pp-bar-line,var(--line));
+    background:var(--pp-bar,#12171e);font-size:11px;color:var(--pp-bar-dim,var(--dim2));
+  }
+  .ov-bar[hidden],.ov-res[hidden]{display:none}
+  .ov-bar .grow{flex:1}
+  .ov-bar .cnt{color:#22c9a0;font-variant-numeric:tabular-nums}
+  .ov-res{
+    position:absolute;left:12px;right:12px;bottom:12px;z-index:6;
+    background:var(--pp-bar,#12171e);border:1px solid var(--pp-bar-line,#2a3340);border-radius:9px;
+    box-shadow:0 10px 30px rgba(0,0,0,.45);padding:8px 10px;display:flex;flex-direction:column;gap:6px;
+  }
+  .ov-res-h{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--pp-bar-fg,#dfe6f0)}
+  .ov-res-h .grow{flex:1}
+  .ov-res textarea{
+    width:100%;height:92px;resize:vertical;border-radius:6px;padding:6px 8px;
+    background:var(--pp-pg-bg,#0f141b);color:var(--pp-bar-fg,#e6eaf2);
+    border:1px solid var(--pp-bar-line,#2a3340);font:12px/1.7 "Microsoft YaHei",sans-serif;
+  }
+  .blk.flash{animation:blkflash 1.1s ease-out}
+  @keyframes blkflash{
+    0%{box-shadow:inset 3px 0 0 rgba(34,201,160,.95);background:rgba(34,201,160,.14)}
+    100%{box-shadow:inset 3px 0 0 rgba(34,201,160,0);background:transparent}
   }
 
   /* 右：可编辑的"纸"——单栏时尽量宽，双栏时按栏宽铺满 */
@@ -451,8 +501,25 @@
           <option value="2.2">220%</option>
         </select>
       </div>
+      <div class="ov-bar" id="ovBar" hidden>
+        <span id="ovInfo">拖动框可移动 / 改大小，空白处拖 = 圈新框，Shift 点 = 多选</span>
+        <div class="grow"></div>
+        <span class="cnt" id="ovCnt"></span>
+        <button class="btn ghost sm" id="ovAll" title="把本页识别框全部选中">本页全选</button>
+        <button class="btn ghost sm" id="ovNone">取消选择</button>
+        <button class="btn sm" id="ovGo" title="只识别选中的框（回车型 dpi，独立于整页识别）">重识别选中</button>
+      </div>
       <div class="ed-scroll" id="leftScroll">
         <div class="pglist" id="pgList"></div>
+      </div>
+      <div class="ov-res" id="ovRes" hidden>
+        <div class="ov-res-h">
+          <b>框选识别结果</b><span id="ovResN"></span>
+          <div class="grow"></div>
+          <button class="btn ghost sm" id="ovResCopy">复制全部</button>
+          <button class="btn ghost sm" id="ovResClose">关闭</button>
+        </div>
+        <textarea id="ovResTxt" readonly spellcheck="false"></textarea>
       </div>
     </section>
 
@@ -494,6 +561,7 @@ const S = {
   upload: null, jobs: [], cur: null, es: null, evCursor: 0,
   blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
   ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
+  ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0,
 };
 
 function toast(msg, bad) {
@@ -696,7 +764,11 @@ async function openJob(id) {
   if (S.es) { S.es.close(); S.es = null; }
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
   S.blocks = null; S.byI = {}; S.dirty = 0; S.page = 1; S.ovOn = false; S.loaded = false;
+  S.ovSel = new Set(); S.ovData = {};
   $("#ovChk").checked = false;
+  $("#ovBar").hidden = true;
+  $("#ovRes").hidden = true;
+  loadOvGeo();
   $("#editorView").hidden = false;
   document.body.classList.add("editing");
   $("#edName").textContent = S.cur.filename || "…";
@@ -847,6 +919,12 @@ function renderPages() {
   applyZoom();
   list.querySelectorAll("img").forEach((img) => {
     img.addEventListener("error", () => { img.style.opacity = ".25"; });
+    // 每页按自己的真实宽高比撑开：粘贴的截图常常一页一个尺寸，
+    // 全用第一页的比例会让后面几页多出留白，识别框就整体错位。
+    img.addEventListener("load", () => {
+      const w = img.naturalWidth, h = img.naturalHeight;
+      if (w && h) img.parentElement.style.setProperty("--pg-ar", (w / h).toFixed(4));
+    });
   });
 }
 
@@ -900,45 +978,373 @@ function onLeftScroll() {
   if (cur && cur !== S.page) markPage(cur, false);
 }
 
-/* 识别框叠加：坐标来自底稿 base.json（canonical 300dpi 像素），可直接当 viewBox 用 */
+/* 识别框叠加：坐标来自底稿 base.json（canonical 300dpi 像素），可直接当 viewBox 用。
+   这里不只是"看一眼"：框能拖、能改大小、空白处能新圈一块；选中几个框就只识别这几块，
+   识别结果直接替换右栏对应段落里那一行（替换不上就摆出来让人复制）。
+   几何改动只影响本任务本页（localStorage 存，重开还在），不动底稿、不动成稿。 */
+const OV_HANDLES = [["nw", -1, -1], ["n", 0, -1], ["ne", 1, -1], ["e", 1, 0],
+                    ["se", 1, 1], ["s", 0, 1], ["sw", -1, 1], ["w", -1, 0]];
+const OV_MIN = 6;   // 框最小边长（canonical px）：再小裁出来也没有字
+
+/* 框的键一律带页前缀：同一份材料第 1 页的 l3 和第 2 页的 l3 不是一个框 */
+function ovKey(page, base) { return "p" + page + ":" + base; }
+function ovKeyPage(key) { return +String(key).slice(1, String(key).indexOf(":")); }
+function ovKeyBase(key) { return String(key).slice(String(key).indexOf(":") + 1); }
+
+function ovStoreKey() { return S.cur ? "wc.ov." + S.cur.id : ""; }
+
+function loadOvGeo() {
+  S.ovGeo = {};
+  S.ovSeq = 0;
+  try {
+    const raw = localStorage.getItem(ovStoreKey());
+    if (raw) S.ovGeo = JSON.parse(raw) || {};
+  } catch (e) { S.ovGeo = {}; }
+  Object.keys(S.ovGeo).forEach((p) => {
+    Object.keys(S.ovGeo[p] || {}).forEach((k) => {
+      if (k[0] === "n") S.ovSeq = Math.max(S.ovSeq, +k.slice(1) || 0);
+    });
+  });
+}
+
+function saveOvGeo() {
+  try { localStorage.setItem(ovStoreKey(), JSON.stringify(S.ovGeo)); } catch (e) {}
+}
+
+function ovPageGeo(page) {
+  return S.ovGeo[page] || (S.ovGeo[page] = {});
+}
+
+/* 某个框现在的几何：拖过的用拖完的，没拖过的用底稿原始框 */
+function ovGeom(key) {
+  const page = ovKeyPage(key), base = ovKeyBase(key);
+  const g = ovPageGeo(page)[base];
+  if (g) return g;
+  const l = ovLineOf(key);
+  return l && l.box ? l.box : null;
+}
+
+function ovSetGeom(key, box, quiet) {
+  const b = box.map((v) => Math.round(v * 10) / 10);
+  if (b[2] - b[0] < OV_MIN) b[2] = b[0] + OV_MIN;
+  if (b[3] - b[1] < OV_MIN) b[3] = b[1] + OV_MIN;
+  ovPageGeo(ovKeyPage(key))[ovKeyBase(key)] = b;
+  if (!quiet) saveOvGeo();
+}
+
+function ovLineOf(key) {
+  const d = S.ovData[ovKeyPage(key)], base = ovKeyBase(key);
+  if (!d || base[0] !== "l") return null;
+  return (d.lines || [])[+base.slice(1)] || null;
+}
+
+function ovToVb(svg, e) {
+  const r = svg.getBoundingClientRect();
+  const vb = svg.viewBox.baseVal;
+  const kx = (vb.width || r.width) / Math.max(1, r.width);
+  const ky = (vb.height || r.height) / Math.max(1, r.height);
+  return [(e.clientX - r.left) * kx, (e.clientY - r.top) * ky];
+}
+
 async function drawOverlay(page) {
   const svg = document.querySelector('.ovl[data-p="' + page + '"]');
   if (!svg || !S.cur) return;
-  if (!S.ovOn) { svg.innerHTML = ""; return; }
+  if (!S.ovOn) { svg.innerHTML = ""; svg.classList.remove("act"); return; }
   const id = S.cur.id;
   let d;
   try { d = await api("/api/jobs/" + id + "/layout/" + page); }
   catch (e) { svg.innerHTML = ""; return; }
-  if (!S.ovOn || S.page !== page || S.cur.id !== id) return;
+  if (!S.ovOn || S.cur.id !== id) return;
+  S.ovData[page] = d;
+  paintOv(page);
+}
+
+/* 只重画这一页的叠加层（不走网络）：拖框时每帧都过这里，必须够快 */
+function paintOv(page) {
+  const svg = document.querySelector('.ovl[data-p="' + page + '"]');
+  const d = S.ovData[page];
+  if (!svg || !d) return;
+  if (!S.ovOn) { svg.innerHTML = ""; return; }
+  svg.classList.add("act");
   svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
+  const r = svg.getBoundingClientRect();
+  const hs = Math.max(3, (d.w / Math.max(1, r.width)) * 4.2);   // 手柄在屏幕上尺寸恒定
   let h = "";
   (d.tables || []).forEach((t) => {
     if (!t.box) return;
     const [x0, y0, x1, y1] = t.box;
-    h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
-      '" height="' + Math.max(1, y1 - y0) + '" fill="none" stroke="#22c9a0" stroke-width="2" ' +
-      'vector-effect="non-scaling-stroke" opacity=".95"/>';
+    h += '<rect class="ovt" x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
+      '" height="' + Math.max(1, y1 - y0) + '"/>';
   });
-  (d.lines || []).forEach((l) => {
+  const one = (key, box, cls, tip) => {
+    h += "<g><title>" + esc(tip || "") + "</title>" +
+      '<rect class="ovb ' + cls + '" data-key="' + key + '" x="' + box[0] + '" y="' + box[1] +
+      '" width="' + Math.max(1, box[2] - box[0]) + '" height="' + Math.max(1, box[3] - box[1]) +
+      '"/></g>';
+  };
+  (d.lines || []).forEach((l, i) => {
     if (!l.box) return;
-    const [x0, y0, x1, y1] = l.box;
-    const low = l.score != null && l.score < 0.9;
-    const stroke = l.dropped ? "#ef5b5b" : (low ? "#eab308" : "#4f8cff");
-    const w = l.dropped ? 2 : (low ? 1.6 : 1);
-    h += '<rect x="' + x0 + '" y="' + y0 + '" width="' + Math.max(1, x1 - x0) +
-      '" height="' + Math.max(1, y1 - y0) + '" fill="' + (l.dropped ? "rgba(239,91,91,.12)" : "none") +
-      '" stroke="' + stroke + '" stroke-width="' + w + '" vector-effect="non-scaling-stroke" opacity="' +
-      (l.dropped ? .95 : .7) + '"/>';
+    const key = ovKey(page, "l" + i);
+    const g = ovGeom(key) || l.box;
+    const cls = (l.dropped ? "dropped" : (l.score != null && l.score < 0.9 ? "low" : "")) +
+      (S.ovSel.has(key) ? " sel" : "");
+    one(key, g, cls, (l.text || "（空行）") + (l.score != null ? "  " + l.score : ""));
+  });
+  Object.keys(ovPageGeo(page)).forEach((base) => {
+    if (base[0] !== "n") return;
+    const key = ovKey(page, base);
+    one(key, ovPageGeo(page)[base], "fresh" + (S.ovSel.has(key) ? " sel" : ""), "新圈的框：只识别框内");
+  });
+  S.ovSel.forEach((key) => {
+    if (ovKeyPage(key) !== page) return;
+    const b = ovGeom(key);
+    if (!b) return;
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    OV_HANDLES.forEach(([n, dx, dy]) => {
+      const x = dx < 0 ? b[0] : dx > 0 ? b[2] : cx;
+      const y = dy < 0 ? b[1] : dy > 0 ? b[3] : cy;
+      h += '<rect class="hd" data-key="' + key + '" data-h="' + n + '" x="' + (x - hs / 2) +
+        '" y="' + (y - hs / 2) + '" width="' + hs + '" height="' + hs + '" rx="1"/>';
+    });
   });
   svg.innerHTML = h;
-  const wrap = svg.parentElement;
-  const old = wrap.querySelector(".skewtag");
-  if (old) old.remove();
-  if (d.skew) {
-    const t = document.createElement("div");
-    t.className = "skewtag";
-    t.textContent = "已纠偏 " + d.skew + "°";
-    wrap.appendChild(t);
+  updateOvBar();
+}
+
+function updateOvBar() {
+  const n = S.ovSel.size;
+  const c = $("#ovCnt");
+  if (c) c.textContent = n ? "已选 " + n + " 框" : "";
+  const go = $("#ovGo");
+  if (!go) return;
+  const busy = !S.cur || S.cur.status === "running" || S.cur.status === "queued";
+  go.disabled = !n || busy;
+  if (!go._busy) go.textContent = n > 1 ? "重识别选中（" + n + "）" : "重识别选中";
+}
+
+/* ---- 拖 / 缩放 / 新圈 ---- */
+let ovDrag = null;
+
+function ovOnDown(e) {
+  if (!S.ovOn || e.button !== 0) return;
+  const svg = e.target.closest ? e.target.closest("svg.ovl") : null;
+  if (!svg) return;
+  const page = +svg.dataset.p;
+  const [x, y] = ovToVb(svg, e);
+  const hd = e.target.closest("rect.hd");
+  const be = e.target.closest("rect.ovb");
+  if (hd) {
+    const b0 = (ovGeom(hd.dataset.key) || []).slice();
+    if (!b0.length) return;
+    ovDrag = { mode: "resize", page, key: hd.dataset.key, h: hd.dataset.h,
+               sx: x, sy: y, b0, moved: false };
+  } else if (be) {
+    const key = be.dataset.key;
+    const multi = e.shiftKey || e.ctrlKey || e.metaKey;
+    if (!S.ovSel.has(key)) {
+      if (!multi) S.ovSel.clear();
+      S.ovSel.add(key);
+    } else if (multi) {
+      S.ovSel.delete(key);
+      paintOv(page);
+      return;
+    }
+    ovDrag = { mode: "move", page, key, sx: x, sy: y,
+               b0: (ovGeom(key) || []).slice(), moved: false };
+    paintOv(page);
+  } else {
+    // 空白处拖 = 圈一个底稿里没有的框（漏行、页眉、章外文字都靠这个补）
+    const key = ovKey(page, "n" + (++S.ovSeq));
+    ovSetGeom(key, [x, y, x + OV_MIN, y + OV_MIN], true);
+    if (!e.shiftKey) S.ovSel.clear();
+    S.ovSel.add(key);
+    ovDrag = { mode: "new", page, key, sx: x, sy: y, b0: [x, y, x, y], moved: false };
+    paintOv(page);
+  }
+  try { svg.setPointerCapture(e.pointerId); } catch (err) {}
+  e.preventDefault();
+}
+
+function ovOnMove(e) {
+  const d = ovDrag;
+  if (!d) return;
+  const svg = document.querySelector('.ovl[data-p="' + d.page + '"]');
+  if (!svg) return;
+  const [x, y] = ovToVb(svg, e);
+  const dx = x - d.sx, dy = y - d.sy;
+  if (d.mode === "move") {
+    ovSetGeom(d.key, [d.b0[0] + dx, d.b0[1] + dy, d.b0[2] + dx, d.b0[3] + dy], true);
+  } else if (d.mode === "resize") {
+    const b = d.b0.slice();
+    if (d.h.indexOf("w") >= 0) b[0] = d.b0[0] + dx;
+    if (d.h.indexOf("e") >= 0) b[2] = d.b0[2] + dx;
+    if (d.h.indexOf("n") >= 0) b[1] = d.b0[1] + dy;
+    if (d.h.indexOf("s") >= 0) b[3] = d.b0[3] + dy;
+    ovSetGeom(d.key, b, true);
+  } else {
+    ovSetGeom(d.key,
+      [Math.min(d.sx, x), Math.min(d.sy, y), Math.max(d.sx, x), Math.max(d.sy, y)], true);
+  }
+  if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) d.moved = true;
+  paintOv(d.page);
+}
+
+function ovOnUp() {
+  const d = ovDrag;
+  ovDrag = null;
+  if (!d) return;
+  if (d.mode === "new" && !d.moved) {
+    delete ovPageGeo(d.page)[ovKeyBase(d.key)];
+    S.ovSel.delete(d.key);
+  }
+  saveOvGeo();
+  paintOv(d.page);
+}
+
+/* ---- 只识别选中的框 ---- */
+function normChars(s) { return String(s == null ? "" : s).replace(/\s+/g, ""); }
+
+function normMap(s) {
+  let out = "", pos = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (!/\s/.test(c)) { out += c; pos.push(i); }
+  }
+  return { s: out, pos: pos };
+}
+
+function simRatio(a, b) {
+  if (!a || !b) return 0;
+  if (a.length < 2 || b.length < 2) return a === b ? 1 : 0;
+  const g = new Map();
+  for (let i = 0; i < a.length - 1; i++) {
+    const k = a.slice(i, i + 2);
+    g.set(k, (g.get(k) || 0) + 1);
+  }
+  let hit = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const k = b.slice(i, i + 2), c = g.get(k) || 0;
+    if (c > 0) { hit++; g.set(k, c - 1); }
+  }
+  return (2 * hit) / ((a.length - 1) + (b.length - 1));
+}
+
+/* 段落里这一行换成新识别结果：按"去掉空白后"的位置定位，
+   OCR 断行/加空格也不至于找不到；找不到返回 null（交给人复制）。 */
+function spliceByNeedle(cur, needle, repl) {
+  const nn = normChars(needle);
+  if (!nn) return null;
+  const map = normMap(cur);
+  const at = map.s.indexOf(nn);
+  if (at < 0) return null;
+  const a = map.pos[at], b = map.pos[at + nn.length - 1] + 1;
+  const ins = String(repl).replace(/\s*\n\s*/g, "");
+  return cur.slice(0, a) + ins + cur.slice(b);
+}
+
+/* 这一框对应右栏哪一段：先用底稿里那一行的原文找（最准），找不到再用识别结果找 */
+function findBlockForText(page, lineText, ocrText) {
+  if (!S.blocks) return null;
+  const cands = S.blocks.filter((b) => b.kind !== "table" && (b.page || 1) === page);
+  const needles = [];
+  const ln = normChars(lineText);
+  if (ln) needles.push(ln);
+  const on = normChars(ocrText);
+  if (on && on !== ln) needles.push(on);
+  let best = null, bestLen = 0;
+  cands.forEach((b) => {
+    const t = normChars(b.orig != null ? b.orig : b.text);
+    if (!t) return;
+    needles.forEach((n) => {
+      if (t.indexOf(n) >= 0 && n.length > bestLen) { best = b; bestLen = n.length; }
+    });
+  });
+  if (best) return best;
+  let score = 0;
+  cands.forEach((b) => {
+    const t = normChars(b.orig != null ? b.orig : b.text);
+    const s = simRatio(needles[0] || "", t);
+    if (s > score) { score = s; best = b; }
+  });
+  return score >= 0.62 ? best : null;
+}
+
+function scrollToBlock(i) {
+  const el = document.querySelector('#paper .blk[data-i="' + i + '"]');
+  const box = $("#rightScroll");
+  if (!el || !box) return;
+  S.syncLock = Date.now() + 400;
+  box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - 40;
+}
+
+function flashBlock(i) {
+  const el = document.querySelector('#paper .blk[data-i="' + i + '"]');
+  if (!el) return;
+  el.classList.remove("flash");
+  void el.offsetWidth;
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 1200);
+}
+
+function showOvRes(list) {
+  const box = $("#ovRes");
+  if (!box) return;
+  $("#ovResN").textContent = list.length + " 处没对上段落，可复制后粘到右栏";
+  $("#ovResTxt").value = list.map((x) => x.text).join("\n");
+  box.hidden = false;
+}
+
+async function ovReocr() {
+  if (!S.cur) return;
+  const page = S.page;
+  const keys = [...S.ovSel].filter((k) => ovKeyPage(k) === page && ovGeom(k));
+  if (!keys.length) { toast("先在左栏点选要识别的框", true); return; }
+  const go = $("#ovGo");
+  go._busy = true;
+  go.disabled = true;
+  go.textContent = "识别中…";
+  try {
+    const r = await api("/api/jobs/" + S.cur.id + "/ocr-region", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page, boxes: keys.map((k) => ovGeom(k)) }),
+    });
+    const items = r.items || [];
+    let hit = 0;
+    const missed = [], touched = [];
+    items.forEach((it, idx) => {
+      const key = keys[idx];
+      const line = ovLineOf(key);
+      const txt = (it.text || "").trim();
+      if (!txt) { missed.push({ key, text: "（这个框里没识别出字）" }); return; }
+      const target = findBlockForText(page, line ? line.text : "", txt);
+      const ta = target && document.querySelector('#paper textarea.edp[data-i="' + target.i + '"]');
+      let out = ta ? spliceByNeedle(ta.value, line ? line.text : "", txt) : null;
+      if (out == null && ta) {
+        // 单行段落（标题、独立成行的条款）：整段就是这一行，直接换掉更符合直觉
+        const own = normChars(target.orig != null ? target.orig : target.text);
+        if (own && own === normChars(line ? line.text : txt)) out = txt;
+      }
+      if (out == null) { missed.push({ key, text: txt }); return; }
+      ta.value = out;
+      autoGrow(ta);
+      hit++;
+      touched.push(target.i);
+    });
+    if (hit) {
+      markDirtySoon();
+      scrollToBlock(touched[0]);
+      touched.forEach(flashBlock);
+    }
+    if (missed.length) showOvRes(missed);
+    else $("#ovRes").hidden = true;
+    const secs = r.elapsed != null ? "，" + r.elapsed + "s" : "";
+    if (hit) toast("已替换 " + hit + " 处，记得保存修订" + secs);
+    else toast(missed.length ? "没对上段落，结果在下方面板里" + secs : "框里没识别出字" + secs, true);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    go._busy = false;
+    updateOvBar();
   }
 }
 
@@ -954,6 +1360,7 @@ async function loadEditable() {
     if (r.pages) { S.pages = r.pages; $("#pgAll").textContent = Math.max(1, r.pages); }
     paintPaper();
     updateDirty();
+    if (S.ovOn) drawOverlay(S.page);
   } catch (e) {
     paper.innerHTML = '<div class="ph bad">' + esc(e.message) + "</div>";
     $("#edSave").disabled = true;
@@ -1355,8 +1762,48 @@ document.addEventListener("click", (e) => {
 });
 $("#ovChk").onchange = (e) => {
   S.ovOn = e.target.checked;
+  const bar = $("#ovBar");
+  if (bar) bar.hidden = !S.ovOn;
   if (S.ovOn) drawOverlay(S.page);
-  else $$(".ovl").forEach((s) => (s.innerHTML = ""));
+  else {
+    $$(".ovl").forEach((s) => { s.innerHTML = ""; s.classList.remove("act"); });
+    const res = $("#ovRes");
+    if (res) res.hidden = true;
+  }
+  updateOvBar();
+};
+
+/* 框选重识别的入口 */
+$("#pgList").addEventListener("pointerdown", ovOnDown);
+document.addEventListener("pointermove", ovOnMove);
+document.addEventListener("pointerup", ovOnUp);
+// 双击一个框 = 就识别这一个，不用先选再点按钮
+$("#pgList").addEventListener("dblclick", (e) => {
+  if (!S.ovOn) return;
+  const be = e.target.closest && e.target.closest("rect.ovb");
+  if (!be) return;
+  e.preventDefault();
+  const key = be.dataset.key;
+  if (!S.ovSel.has(key)) { S.ovSel.clear(); S.ovSel.add(key); paintOv(ovKeyPage(key)); }
+  ovReocr();
+});
+$("#ovGo").onclick = ovReocr;
+$("#ovAll").onclick = () => {
+  const d = S.ovData[S.page];
+  if (!d) return;
+  S.ovSel.clear();
+  (d.lines || []).forEach((l, i) => { if (l.box) S.ovSel.add(ovKey(S.page, "l" + i)); });
+  Object.keys(ovPageGeo(S.page)).forEach((b) => { if (b[0] === "n") S.ovSel.add(ovKey(S.page, b)); });
+  paintOv(S.page);
+};
+$("#ovNone").onclick = () => { S.ovSel.clear(); paintOv(S.page); };
+$("#ovResClose").onclick = () => { $("#ovRes").hidden = true; };
+$("#ovResCopy").onclick = async () => {
+  const t = $("#ovResTxt");
+  t.select();
+  try { await navigator.clipboard.writeText(t.value); }
+  catch (e) { document.execCommand("copy"); }
+  toast("已复制 " + t.value.replace(/\n+$/, "").split("\n").length + " 行");
 };
 $("#zoomSel").onchange = applyZoom;
 $("#paperSel").onchange = (e) => applyPaper(e.target.value, "", false);
@@ -1381,6 +1828,18 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "\\" && !inField) { e.preventDefault(); toggleSolo(); }
+  // 框选态下：回车型 = 只识别选中的框；Esc 先撤选择，再撤编辑台
+  if (e.key === "Enter" && !inField && S.ovOn && S.ovSel.size) {
+    e.preventDefault();
+    ovReocr();
+    return;
+  }
+  if (e.key === "Escape" && !inField && S.ovSel.size) {
+    e.preventDefault();
+    S.ovSel.clear();
+    paintOv(S.page);
+    return;
+  }
   if (e.key === "Escape" && !inField) {
     if ($("#edSave").disabled || confirm("有未保存的修订，仍要返回任务列表吗？")) closeEditor();
     else e.preventDefault();
