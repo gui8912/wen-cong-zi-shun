@@ -440,6 +440,74 @@ def _issue_order(it):
     return (page, 1, float(it.get("blk") if it.get("blk") is not None else 0))
 
 
+# 折起来的两档页质：糊到底、干脆没字。都在"逐条改没用"这一列
+_QUAL_FOLD = ("bad", "blank")
+
+
+def _page_quality_map(job) -> dict:
+    """读已有的体检结论，不重算。
+
+    翻疑点清单时不该为了补一句"这页糊"再等一遍渲染——那要几十秒，
+    人点开清单就是为了快。没有体检文件就返回空，清单照原样铺开。
+    """
+    path = getattr(job, "quality", None) or os.path.join(job.dir, "page_quality.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = (json.load(f) or {}).get("pages") or []
+    except Exception:
+        return {}
+    out = {}
+    for r in rows:
+        try:
+            out[int(r.get("page") or 0)] = r
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _issue_folds(items, qmap: dict):
+    """把"页本身认不出"的那几页的疑点收成一行。
+
+    这是疑点清单里最容易白做的一部分：第 3 页 120dpi，19 处低置信不是 19 个错，
+    是同一件事的 19 种表现——人一条条核过去、一条条改，改完还是错的，而真正该做的
+    只有一件：把那页重扫。所以这些条目默认折叠，一行说清"为什么折叠、怎么办"，
+    要看再展开。
+
+    只说"怎么摆"，不动"算多少"：胶囊上的待核数、已核数仍是全量，
+    折叠只是别让 19 行噪音把该看的那 3 行挤出屏幕。全页都核过了就不折，
+    那是人的核对记录，收起来等于把人做过的事藏了。
+    """
+    folds = []
+    for lv in _QUAL_FOLD:
+        pages, cnt, opn, why = [], 0, 0, ""
+        for it in items:
+            try:
+                pg = int(it.get("page") or 0)
+            except (TypeError, ValueError):
+                continue
+            q = qmap.get(pg)
+            if not q or (q.get("level") or "") != lv:
+                continue
+            if pg not in pages:
+                pages.append(pg)
+                if not why:
+                    why = ((q.get("reasons") or [""])[0] or "").strip()
+            cnt += 1
+            if not it.get("acked"):
+                opn += 1
+        if not pages or not opn:
+            continue
+        pages.sort()
+        hint = ""
+        for pg in pages:
+            hint = ((qmap.get(pg) or {}).get("hints") or [""])[0] or ""
+            if hint:
+                break
+        folds.append({"level": lv, "pages": pages, "count": cnt, "open": opn,
+                      "why": why, "hint": hint})
+    return folds
+
+
 def _ack_path(job) -> str:
     return os.path.join(job.dir, "issues_ack.json")
 
@@ -1052,7 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, msg, code=400):
         self._json({"ok": False, "error": msg}, code)
 
-    def _file(self, path, download_name=""):
+    def _file(self, path, download_name="", no_cache=False):
         if not os.path.isfile(path):
             self._err("文件不存在", 404)
             return
@@ -1061,6 +1129,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(size))
+        if no_cache:
+            # 单文件前端：浏览器按启发式缓存了 index.html，改完按钮人刷新还是旧的，
+            # 报上来就成了"你说的那个链接我这儿没有"。宁可不缓存，它只有一个文件。
+            self.send_header("Cache-Control", "no-store, must-revalidate")
         if download_name:
             from urllib.parse import quote
             self.send_header("Content-Disposition",
@@ -1079,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = unquote(u.path), parse_qs(u.query)
         try:
             if path in ("/", "/index.html"):
-                return self._file(os.path.join(WEB_DIR, "index.html"))
+                return self._file(os.path.join(WEB_DIR, "index.html"), no_cache=True)
             if path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
@@ -1648,6 +1720,9 @@ class Handler(BaseHTTPRequestHandler):
         for it in items:
             it["acked"] = it["key"] in ack
         open_n = sum(1 for it in items if not it["acked"])
+        # 页本身糊的那几页先折起来：一行说清"先重扫"，别拿 19 行噪音占屏
+        folds = _issue_folds(items, _page_quality_map(job))
+        folded = sum(f["open"] for f in folds)
 
         # 段落级结论没有单点位置（编号重复、孤立短段），单独摆出来供通看
         notes = []
@@ -1662,8 +1737,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "threshold": ISSUE_THR,
                            "counts": {"total": len(items), "low": low, "dropped": dropped,
                                       "num": len(num),
-                                      "acked": len(items) - open_n, "open": open_n},
-                           "items": items, "notes": notes})
+                                      "acked": len(items) - open_n, "open": open_n,
+                                      "folded": folded},
+                           "items": items, "notes": notes, "folds": folds})
 
     def _ack_issues(self, job, body):
         """把「这一处我核过了」记下来。

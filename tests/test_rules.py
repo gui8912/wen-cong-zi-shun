@@ -1871,6 +1871,112 @@ class TestLayoutProfile(unittest.TestCase):
                          {"table_mode": "full", "table_pages": "3-4", "borderless": False})
 
 
+class TestIssueFolds(unittest.TestCase):
+    """糊页的疑点先折起来：19 行噪音会把该看的那 3 行挤出屏幕。
+
+    但折叠只是"摆放"，不是"不算"——胶囊上的待核数一处不少，
+    否则等于替人把没看的条目划掉了。
+    """
+
+    def _handler(self):
+        import server
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        return server, FakeH()
+
+    def _job(self, lines, quality=None):
+        import json
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "base.json"), "w", encoding="utf-8") as f:
+            json.dump({"lines": lines, "paragraphs": []}, f, ensure_ascii=False)
+        if quality is not None:
+            with open(os.path.join(d, "page_quality.json"), "w", encoding="utf-8") as f:
+                json.dump({"pages": quality, "summary": {}}, f, ensure_ascii=False)
+        return type("J", (), {"base": os.path.join(d, "base.json"),
+                              "blocks": os.path.join(d, "blocks.json"),
+                              "edits": os.path.join(d, "edits.json"),
+                              "quality": os.path.join(d, "page_quality.json"),
+                              "dir": d})()
+
+    def _lines(self, page, n, y0=100):
+        return [{"page": page, "text": "第%d行" % i, "score": 0.5,
+                 "box": [10, y0 + i * 30, 300, y0 + i * 30 + 20]} for i in range(n)]
+
+    def test_bad_page_is_folded_but_still_counted(self):
+        server, h = self._handler()
+        job = self._job(self._lines(1, 1) + self._lines(3, 4),
+                        quality=[{"page": 1, "level": "ok"},
+                                 {"page": 3, "level": "bad",
+                                  "reasons": ["120dpi，字边糊成一片"],
+                                  "hints": ["找原件按 300dpi 重扫这一页"]}])
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["counts"]["total"], 5)
+        self.assertEqual(out["counts"]["open"], 5)      # 折叠不改条数
+        self.assertEqual(out["counts"]["folded"], 4)
+        self.assertEqual(len(out["folds"]), 1)
+        f = out["folds"][0]
+        self.assertEqual((f["level"], f["pages"], f["count"], f["open"]),
+                         ("bad", [3], 4, 4))
+        self.assertIn("120dpi", f["why"])
+        self.assertIn("300dpi", f["hint"])
+
+    def test_blank_page_folds_with_its_own_reason(self):
+        server, h = self._handler()
+        job = self._job(self._lines(2, 2) + self._lines(5, 1),
+                        quality=[{"page": 2, "level": "ok"},
+                                 {"page": 5, "level": "blank", "reasons": ["几乎没有字"]}])
+        f = server.Handler._issues(h, job)["folds"][0]
+        self.assertEqual((f["level"], f["pages"]), ("blank", [5]))
+
+    def test_fully_acked_bad_page_is_not_folded(self):
+        """全核过了就不折：那是人的核对记录，收起来等于把他做过的事藏了。"""
+        server, h = self._handler()
+        job = self._job(self._lines(3, 2),
+                        quality=[{"page": 3, "level": "bad", "reasons": ["糊"]}])
+        keys = [it["key"] for it in server.Handler._issues(h, job)["items"]]
+        server.Handler._ack_issues(h, job, {"keys": keys, "ack": True})
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["folds"], [])
+        self.assertEqual(out["counts"]["folded"], 0)
+        self.assertEqual(out["counts"]["total"], 2)      # 条数照旧，只是不折
+
+    def test_no_quality_file_degrades_to_flat_list(self):
+        """老任务没有体检文件：清单照原样铺开，不能因此少报一条。"""
+        server, h = self._handler()
+        out = server.Handler._issues(h, self._job(self._lines(3, 3)))
+        self.assertEqual(out["folds"], [])
+        self.assertEqual(out["counts"]["total"], 3)
+
+    def test_frontend_folds_but_keeps_counts(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("function foldState", html)
+        self.assertIn("if (hidden.has(it.page)) return;", html)   # 收着的那几页不逐条摆
+        # 「全部标为已核」不碰收着的条目：人没看见就替人勾，等于替他走过场
+        self.assertIn("!hidden.has(x.page)", html)
+        self.assertIn("S.foldOpen", html)
+        # 重画面板会把按下的按钮摘掉，摘掉的节点不能被当成"点在外头"而关掉面板
+        self.assertIn("e.target.isConnected", html)
+
+    def test_index_html_is_served_no_cache(self):
+        """单文件前端按启发式缓存，改完刷新还是旧的——人只会说"我这儿没有那个按钮"。"""
+        with open(os.path.join(ROOT, "app", "server.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('os.path.join(WEB_DIR, "index.html"), no_cache=True', src)
+        self.assertIn('"Cache-Control", "no-store, must-revalidate"', src)
+
+
 class TestQualityApi(unittest.TestCase):
     """体检要落盘、单页重查要并回整篇、坏文件不能把任务带崩。"""
 

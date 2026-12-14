@@ -207,6 +207,23 @@
   }
   .issue-pop .ii .ck:hover{border-color:#4d6b53;color:#a8d8bd}
   .issue-pop .ii.acked .ck{background:#12241f;border-color:#1f4a3f;color:#7ee0c0}
+  /* 糊页/空白页的疑点收成一行：第 3 页 120dpi 的 19 条低置信不是 19 个错，
+     是同一件事的 19 种表现。铺开只会把该看的那几条挤出屏幕，所以折起来，
+     把"先重扫"这件事摆在最前面。 */
+  .issue-pop .fold{margin:7px 10px 3px;padding:7px 9px;border-radius:7px;font-size:11.5px;
+    line-height:1.6;color:#f2d8a8;background:#241a10;border:1px solid #4a3418}
+  .issue-pop .fold.blank{color:#b9c4d2;background:#1b202a;border-color:#333d4c}
+  .issue-pop .fold .fh{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .issue-pop .fold .fh b{color:#f0b878;font-weight:600;white-space:nowrap}
+  .issue-pop .fold.blank .fh b{color:#9aa7b8}
+  .issue-pop .fold .fh span{color:var(--dim2);white-space:nowrap}
+  .issue-pop .fold .fh .lnk{
+    flex:0 0 auto;width:auto;margin-left:auto;background:none;border:0;padding:0;cursor:pointer;
+    font-size:11px;color:#f0b878;text-decoration:underline;text-underline-offset:2px;white-space:nowrap;
+  }
+  .issue-pop .fold .fwhy{margin-top:3px;color:#c3cdda}
+  .issue-pop .fold .fwhy .hint{color:#8fa0b5}
+  .issue-pop .fold .fwhy .hint:before{content:"→ ";color:#f0b878}
   .issue-pop .ilink{
     flex:0 0 auto;width:auto;max-width:100%;margin-left:auto;overflow:hidden;
     text-overflow:ellipsis;
@@ -795,6 +812,7 @@ const S = {
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
   ovMode: "replace",
   issues: null,
+  foldOpen: {},                 // 哪几档糊页已展开（只记界面上看没看，不写盘）
   quality: null,                // 扫描质量体检（转换时算好，按需拉）
   layoutFrom: null,             // 同批沿用的来源 {id, score}
   tblSel: null,
@@ -1057,6 +1075,7 @@ async function openJob(id) {
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
+  S.foldOpen = {};          // 折叠状态也跟着任务走：新任务的糊页一律先收着
   S.quality = null;         // 页质体检同理，不能拿着上一份的结论说这一份
   hideAckBar();             // 「核过」条跟着任务走，绝不能标到上一个任务上
   S.undo = []; S.redo = [];  // 撤销栈按任务算，换任务不能带着上一份的
@@ -1144,6 +1163,28 @@ function renderEditor() {
 /* 疑点清单：自检早就点出了「第 3 页有 2 处低置信」，可界面上只有一句悬停文字，
    看到的人还得自己翻到那页逐行找。清单把每条疑点连页码、置信度、原行原文一起摆出来，
    点一条就直接送到那一段并选中——发现的成果要能变成手上的动作，否则等于白查。 */
+/* 折叠的现场：哪几页正收着、合计几处还开着。
+   后端给的是"初判"，本地勾了 ✓ 之后必须重算——全核完了那一行还挂着"先折叠"，
+   等于把人已经做完的事又说成待办。 */
+function foldState() {
+  const items = (S.issues && S.issues.items) || [];
+  if (!S.foldOpen) S.foldOpen = {};
+  const folds = ((S.issues && S.issues.folds) || []).map((f) => {
+    const pg = f.pages || [];
+    const mine = items.filter((x) => pg.indexOf(x.page) >= 0);
+    return Object.assign({}, f, {
+      count: mine.length,
+      open: mine.filter((x) => !x.acked).length
+    });
+  }).filter((f) => f.open > 0 && f.count > 0);
+  const hidden = new Set();       // 收着、先不逐条摆的页
+  folds.forEach((f) => {
+    if (!S.foldOpen[f.level]) f.pages.forEach((p) => hidden.add(p));
+  });
+  const folded = folds.reduce((s, f) => s + (S.foldOpen[f.level] ? 0 : f.open), 0);
+  return { folds, hidden, folded };
+}
+
 function renderIssueChip(auditKinds) {
   const chip = $("#edIssue");
   const iss = S.issues;
@@ -1157,12 +1198,14 @@ function renderIssueChip(auditKinds) {
   const c = iss.counts;
   const open = c.open === undefined ? n : c.open;
   const v = (S.cur && S.cur.summary && S.cur.summary.verify) || null;
+  const fold = foldState().folded;
   chip.hidden = false;
   chip.classList.toggle("done", open === 0);
   chip.textContent = open ? open + " 处待核" : "疑点已核完";
   chip.title = "低置信 " + c.low + " 行 · 被剔 " + c.dropped + " 行"
     + (c.num ? " · 数字编号 " + c.num + " 处" : "")
     + " · 已核 " + (n - open) + "/" + n + " 处"
+    + (fold ? " · 其中 " + fold + " 处在糊页，先重扫再看" : "")
     + (v ? " · 逐行复核存疑 " + v.doubts + " 处" : "")
     + (auditKinds ? " · 另有 " + auditKinds + " 类整篇提醒" : "")
     + (open ? "\n点开逐条核对：核过一条就点它右边的 ✓" : "\n点开可回看，或清空核对记录重来");
@@ -1175,6 +1218,7 @@ function recountIssues() {
   if (S.issues && S.issues.counts) {
     S.issues.counts.acked = acked;
     S.issues.counts.open = it.length - acked;
+    S.issues.counts.folded = foldState().folded;
   }
   renderIssueChip();
 }
@@ -1417,15 +1461,35 @@ function renderIssuePop() {
         : '<button class="ilink" data-act="clear">清空核对记录</button>')
       : "")
     + "</div>";
+  // 糊页/空白页：先说清"这页得重扫"，再把人要不要逐条看的选择交回去。
+  // 折叠只是摆放方式，条数一个不少——收着的那些仍算在"待核"里。
+  const { folds, hidden } = foldState();
+  folds.forEach((f) => {
+    const on = !!S.foldOpen[f.level];
+    const pgTxt = f.pages.length === 1 ? "第 " + f.pages[0] + " 页"
+      : "第 " + f.pages.join("、") + " 页";
+    h += '<div class="fold ' + f.level + '">'
+      + '<div class="fh"><b>' + pgTxt + (f.level === "blank" ? "没有字" : "本身糊") + "</b>"
+      + "<span>" + f.count + " 处" + (on ? "已展开" : "已折叠")
+      + (f.count > f.open ? " · 已核 " + (f.count - f.open) : "") + "</span>"
+      + '<button class="lnk" data-act="fold" data-lv="' + f.level + '">'
+      + (on ? "收起" : "还是逐条看") + "</button></div>"
+      + '<div class="fwhy">' + esc(f.why || "这页认不清")
+      + (f.level === "blank" ? "；空白页不必核"
+        : "；重扫后疑点会自己重出，逐条改是白做")
+      + (f.hint ? '<div class="hint">' + esc(f.hint) + "</div>" : "")
+      + "</div></div>";
+  });
   // 把"这页本来就糊"接进清单：不然人会一条条改，而真正该做的是重扫
   const q = pageQualityOf();
-  if (q && (q.level === "bad" || q.level === "warn")) {
+  if (q && !hidden.has(q.page) && (q.level === "bad" || q.level === "warn")) {
     h += '<div class="qnote ' + q.level + '">第 ' + q.page + " 页扫描质量"
       + (q.level === "bad" ? "不行" : "勉强") + "：" + esc((q.reasons || [])[0] || "")
       + (q.level === "bad" ? "<br>这页的疑点多半是页糊造成的，先重扫比逐条改省事" : "")
       + '<button class="lnk" data-act="qpage">看这一页的体检</button></div>';
   }
   items.forEach((it, n) => {
+    if (hidden.has(it.page)) return;   // 收着的那几页：上面那行已经代表它们
     const line = it.kind === "low" || it.kind === "dropped";
     // 数字类疑点：字形上看不出来，标题直接给结论（跳号/对不上/全角…），不给置信度
     const label = line ? (it.kind === "dropped" ? "已剔除" : "低置信") : (it.tag || "数字编号");
@@ -1461,7 +1525,12 @@ function renderIssuePop() {
   if (bulk) {
     bulk.onclick = () => {
       if (bulk.dataset.act === "all") {
-        ackIssue(items.filter((x) => !x.acked).map((x) => x.key), true);
+        // 收着的那些不跟着标：那页要重扫，人根本没看见，替人勾了就是替他走过场
+        const shown = items.filter((x) => !x.acked && !hidden.has(x.page));
+        const rest = items.filter((x) => !x.acked && hidden.has(x.page)).length;
+        ackIssue(shown.map((x) => x.key), true).then(() => {
+          if (rest) toast("另有 " + rest + " 处在糊页上没收：先重扫，扫完这些会自己消失");
+        });
       } else if (bulk.dataset.act === "qpage") {
         gotoQualityOfPage();
       } else {
@@ -1469,6 +1538,14 @@ function renderIssuePop() {
       }
     };
   }
+  // 展开/收起只看不写盘：这是"我现在想不想逐条看"，不是稿子的状态
+  $$("#issuePop .fold .lnk").forEach((b) => {
+    b.onclick = () => {
+      S.foldOpen[b.dataset.lv] = !S.foldOpen[b.dataset.lv];
+      renderIssuePop();
+      recountIssues();
+    };
+  });
   const ql = $("#issuePop .qnote .lnk");
   if (ql) ql.onclick = () => gotoQualityOfPage();
 }
@@ -3044,6 +3121,10 @@ $("#edMore").onclick = (e) => {
   }
 };
 document.addEventListener("click", (e) => {
+  // 面板里的按钮点一下会重画面板（勾 ✓、展开折叠行都算），原按钮已经从文档里摘掉；
+  // 这时 closest 找不到 .popwrap，会被误判成"点在外头"，面板自己就关了——
+  // 人得重新点开胶囊才能勾下一条。摘掉的节点不算"点在外面"。
+  if (!e.target.isConnected) return;
   if (!e.target.closest(".popwrap")) {
     $("#edPop").classList.remove("on"); closeIssuePop(); closeQualityPop();
   }
