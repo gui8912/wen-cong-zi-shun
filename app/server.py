@@ -291,6 +291,87 @@ def _edits_count(path: str) -> int:
 # 与其把成稿写成几百页，不如当场拒掉。
 MAX_TROWS, MAX_TCOLS = 400, 60
 
+ISSUE_THR = 0.90          # 与 audit.py 的 --min-score 默认值同口径
+
+
+def _issue_key(kind: str, page, box, text: str) -> str:
+    """一条疑点的稳定指纹：种类 + 页 + 框左上角 + 文字哈希。
+
+    base.json 是 OCR 底稿，改字保存不会动它，所以同一处疑点每次算出来都是同一个键。
+    人标的「已核」才能跨刷新、跨保存留下来——记不住进度，十几页的稿子核到第 8 条
+    去喝口水，回来又得从第 1 条找，于是人干脆不核了。
+    """
+    b = box if isinstance(box, list) and len(box) >= 2 else [0, 0]
+    try:
+        pos = "%d,%d" % (round(float(b[0])), round(float(b[1])))
+    except Exception:
+        pos = "0,0"
+    h = hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:8]
+    try:
+        pg = int(page or 0)
+    except Exception:
+        pg = 0
+    return "%s:%d:%s:%s" % (kind, pg, pos, h)
+
+
+def _issue_items(base: dict, thr: float = ISSUE_THR):
+    """从底稿里摊出该人看一眼的行：低置信 + 被剔。
+
+    只读、只算，不写盘——自检报告、疑点接口、批量标记三处都走这一个口径，
+    免得界面上说「7 处」、报告里说「5 处」，人不知道该信哪个。
+    """
+    items, low, dropped = [], 0, 0
+    for ln in base.get("lines") or []:
+        txt = (ln.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            page = int(ln.get("page") or 0)
+        except Exception:
+            page = 0
+        try:
+            score = round(float(ln.get("score") or 0.0), 4)
+        except Exception:
+            score = 0.0
+        box = ln.get("box")
+        if ln.get("dropped"):
+            dropped += 1
+            items.append({"kind": "dropped", "page": page, "text": txt, "score": score,
+                          "box": box, "key": _issue_key("dropped", page, box, txt),
+                          "why": "被判成页眉/页脚/装饰层，没进正文"})
+        elif score < thr:
+            low += 1
+            items.append({"kind": "low", "page": page, "text": txt, "score": score,
+                          "box": box, "key": _issue_key("low", page, box, txt),
+                          "why": f"置信度 {score:.2f}，低于 {thr:.2f}"})
+    # 先页后行位置：核对时顺着往下走，不用来回跳
+    items.sort(key=lambda x: (x["page"], float((x.get("box") or [0, 0, 0, 1])[1] or 0)))
+    return items, low, dropped
+
+
+def _ack_path(job) -> str:
+    return os.path.join(job.dir, "issues_ack.json")
+
+
+def _load_ack(job) -> dict:
+    """已核记录：{指纹: {"at": 时间戳}}。读不出来就当没核过，不能因此卡住清单。"""
+    try:
+        with open(_ack_path(job), encoding="utf-8") as f:
+            d = json.load(f) or {}
+        keys = d.get("keys")
+        return keys if isinstance(keys, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_ack(job, keys: dict) -> None:
+    p = _ack_path(job)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"keys": keys, "updated": int(time.time())}, f,
+                  ensure_ascii=False, indent=1)
+    os.replace(tmp, p)
+
 
 def _clean_grid(g):
     """把前端给的表整体校验成矩形网格。返回 None 表示这张表不能用。
@@ -900,6 +981,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     return self._err("任务不存在", 404)
                 return self._ocr_region(job, _read_json(self))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/issues/ack$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                return self._ack_issues(job, _read_json(self))
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/edits$", path)
             if m:
                 job = JOBS.get(m.group(1))
@@ -1247,27 +1334,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._err(f"底稿读取失败: {e}", 500)
 
-        thr = 0.90          # 与 audit.py 的 --min-score 默认值同口径
-        items, low, dropped = [], 0, 0
-        for ln in base.get("lines") or []:
-            txt = (ln.get("text") or "").strip()
-            if not txt:
-                continue
-            page = int(ln.get("page") or 0)
-            score = round(float(ln.get("score") or 0.0), 4)
-            box = ln.get("box")
-            if ln.get("dropped"):
-                dropped += 1
-                items.append({"kind": "dropped", "page": page, "text": txt,
-                              "score": score, "box": box,
-                              "why": "被判成页眉/页脚/装饰层，没进正文"})
-            elif score < thr:
-                low += 1
-                items.append({"kind": "low", "page": page, "text": txt,
-                              "score": score, "box": box,
-                              "why": f"置信度 {score:.2f}，低于 {thr:.2f}"})
-        # 先页后行位置：核对时顺着往下走，不用来回跳
-        items.sort(key=lambda x: (x["page"], float((x.get("box") or [0, 0, 0, 1])[1] or 0)))
+        items, low, dropped = _issue_items(base)
+        ack = _load_ack(job)
+        for it in items:
+            it["acked"] = it["key"] in ack
+        open_n = sum(1 for it in items if not it["acked"])
 
         # 段落级结论没有单点位置（编号重复、孤立短段），单独摆出来供通看
         notes = []
@@ -1279,9 +1350,62 @@ class Handler(BaseHTTPRequestHandler):
                              for x in (json.load(f).get("issues") or [])]
             except Exception:
                 notes = []
-        return self._json({"ok": True, "threshold": thr,
-                           "counts": {"total": len(items), "low": low, "dropped": dropped},
+        return self._json({"ok": True, "threshold": ISSUE_THR,
+                           "counts": {"total": len(items), "low": low, "dropped": dropped,
+                                      "acked": len(items) - open_n, "open": open_n},
                            "items": items, "notes": notes})
+
+    def _ack_issues(self, job, body):
+        """把「这一处我核过了」记下来。
+
+        清单是照底稿现算的，不记进度的话刷新一次就全回到未核，人没法分批核——
+        而校对本来就是今天核三页、明天接着来。这里只记「哪几条看过」，
+        底稿、成稿、修订记录一概不碰。
+        """
+        if not job:
+            return self._err("任务不存在", 404)
+        if not os.path.isfile(job.base):
+            return self._err("这个任务还没有底稿，等转换完成再看", 409)
+        try:
+            with open(job.base, encoding="utf-8") as f:
+                base = json.load(f)
+        except Exception as e:
+            return self._err(f"底稿读取失败: {e}", 500)
+        items, _low, _dropped = _issue_items(base)
+        known = {it["key"]: it for it in items}
+
+        on = bool(body.get("ack", True))
+        if body.get("all"):
+            # 「全核过了」只按现算出来的清单落，不凭前端传来的键，免得存进废键
+            keys = [it["key"] for it in items]
+        else:
+            raw = body.get("keys")
+            if raw is None and body.get("key"):
+                raw = [body.get("key")]
+            keys = [str(k) for k in (raw or []) if k]
+        if not keys:
+            return self._err("没说要核哪一条", 400)
+        # 只认清单里真有的键：前端换了任务、底稿重跑过，旧键写进去就是假进度
+        keys = [k for k in keys if k in known]
+        if not keys:
+            return self._err("这条疑点已经不在清单里了，刷新一下再看", 409)
+
+        ack = _load_ack(job)
+        now = int(time.time())
+        for k in keys:
+            if on:
+                ack.setdefault(k, {"at": now})
+            else:
+                ack.pop(k, None)
+        try:
+            _save_ack(job, ack)
+        except Exception as e:
+            return self._err(f"核对结果存不下来: {e}", 500)
+
+        open_n = sum(1 for it in items if it["key"] not in ack)
+        return self._json({"ok": True, "acked": keys, "on": on,
+                           "counts": {"total": len(items), "open": open_n,
+                                      "acked": len(items) - open_n}})
 
     def _editable(self, job):
         """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。

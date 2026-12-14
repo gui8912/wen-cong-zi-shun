@@ -141,31 +141,63 @@
   .ed-meta{font-size:11.5px;color:var(--dim2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw}
   .ed-chip{
     flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;cursor:default;
-    color:#f0d089;background:#221c10;border:1px solid #3d3218;
+    color:#f0d089;background:#221c10;border:1px solid #3d3218;white-space:nowrap;
   }
   /* 疑点胶囊可点：自检说了"第 3 页有问题"，点开就该能直接送到那一段 */
   button.ed-chip{cursor:pointer;font-family:inherit;line-height:1.6}
   button.ed-chip:hover{background:#2c2314;border-color:#5a4820}
   button.ed-chip[hidden]{display:none}
-  .issue-pop{width:440px;max-width:calc(100vw - 24px);max-height:min(58vh,520px);overflow:auto;padding:0}
+  /* 全核完了要看得出来：胶囊还亮着黄，人会以为还有事没做 */
+  button.ed-chip.done{color:#7ee0c0;background:#12241f;border-color:#1f4a3f}
+  button.ed-chip.done:hover{background:#162c26;border-color:#2c6353}
+  /* 清单比胶囊宽得多：跟着胶囊右对齐，窄窗口下会整块滑到屏幕外（左边缘负值）。
+     改成固定定位，开的时候按胶囊位置往视口里贴，左右上下都夹一下。
+     选择器要压过后面那条通用 .pop{position:absolute}，否则还是按胶囊定位。 */
+  .pop.issue-pop{
+    position:fixed;top:0;left:0;right:auto;width:440px;
+    max-width:calc(100vw - 24px);max-height:min(58vh,520px);overflow:auto;padding:0;
+  }
   .issue-pop .ih{
-    position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;
+    position:sticky;top:0;z-index:1;display:flex;align-items:center;flex-wrap:wrap;gap:8px;row-gap:3px;
     padding:8px 10px;font-size:11px;color:var(--dim2);background:#1a2029;
     border-bottom:1px solid #2c3644;letter-spacing:.3px;
   }
   .issue-pop .ih .grow{flex:1}
+  /* 表头这一行字少但挤：不锁住不换行，窄屏会把「疑点清单」拆成三行 */
+  .issue-pop .ih b,.issue-pop .ih span,.issue-pop .ih .ilink{white-space:nowrap;flex:none}
+  .issue-pop .ih .grow{flex:1;min-width:8px}
   .issue-pop .ii{
-    display:block;width:100%;text-align:left;background:none;border:0;border-radius:7px;
-    padding:7px 9px;font-size:12.5px;color:#d6dfec;cursor:pointer;line-height:1.55;
+    display:flex;align-items:flex-start;gap:6px;width:100%;border-radius:7px;padding:2px 4px 2px 2px;
   }
   .issue-pop .ii:hover{background:#232c39}
+  .issue-pop .ii .go{
+    flex:1;min-width:0;display:block;text-align:left;background:none;border:0;
+    padding:5px 5px 5px 7px;font-size:12.5px;color:#d6dfec;cursor:pointer;line-height:1.55;
+  }
   .issue-pop .ii .hd{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dim2);margin-bottom:2px}
   .issue-pop .ii .hd b{color:#f0d089;font-weight:600}
+  .issue-pop .ii .hd .ok{color:#7ee0c0}
   .issue-pop .ii .tx{
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
     word-break:break-all;
   }
   .issue-pop .ii.dropped .hd b{color:#9dc0ff}
+  .issue-pop .ii.acked .go{opacity:.45}
+  .issue-pop .ii.acked .tx{text-decoration:line-through;text-decoration-color:#4a5566}
+  .issue-pop .ii .ck{
+    flex:none;width:22px;height:22px;margin-top:6px;border-radius:6px;cursor:pointer;
+    background:#1b222c;border:1px solid #33404f;color:#6b7a8d;font-size:12px;line-height:1;
+    padding:0;
+  }
+  .issue-pop .ii .ck:hover{border-color:#4d6b53;color:#a8d8bd}
+  .issue-pop .ii.acked .ck{background:#12241f;border-color:#1f4a3f;color:#7ee0c0}
+  .issue-pop .ilink{
+    flex:0 0 auto;width:auto;max-width:100%;margin-left:auto;overflow:hidden;
+    text-overflow:ellipsis;
+    background:none;border:0;padding:0;cursor:pointer;
+    font-size:11px;color:#f0d089;text-decoration:underline;text-underline-offset:2px;
+  }
+  .issue-pop .ilink:hover{color:#ffdf9e}
   .issue-pop .nt{padding:7px 10px;font-size:11.5px;color:var(--dim);line-height:1.6}
   .issue-pop .nt b{color:#d6dfec;font-weight:600}
   .issue-pop .empty{padding:14px 12px;font-size:12.5px;color:var(--dim2)}
@@ -399,6 +431,27 @@
   }
   .toast.on{opacity:1;transform:translate(-50%,0)}
   .toast.bad{border-color:#5a2b31;color:#ffb3b3}
+  /* 跳到疑点后的「核过」条：清单一点就收起（不然盖住刚选中的那段字），
+     可这样一来「看完了」就没地方落手——补一条常驻底部的短条，核过就顺下一条 */
+  .ackbar{
+    position:fixed;left:50%;bottom:104px;transform:translateX(-50%);z-index:98;
+    display:flex;align-items:center;gap:8px;padding:7px 9px 7px 12px;
+    max-width:min(560px,calc(100vw - 24px));
+    background:#1b2330;border:1px solid #33405a;border-radius:10px;
+    font-size:12px;color:var(--dim2);box-shadow:0 6px 20px #0006;
+  }
+  .ackbar[hidden]{display:none}
+  .ackbar .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#dbe4f2}
+  .ackbar #ackOk{
+    flex:none;font-family:inherit;font-size:12px;cursor:pointer;padding:4px 9px;border-radius:7px;
+    color:#7ee0c0;background:#12241f;border:1px solid #1f4a3f;
+  }
+  .ackbar #ackOk:hover{background:#162c26;border-color:#2c6353}
+  .ackbar #ackNo{
+    flex:none;background:none;border:0;color:#6b7a8d;font-size:15px;line-height:1;
+    cursor:pointer;padding:0 4px;
+  }
+  .ackbar #ackNo:hover{color:#aab6c6}
 
   /* 小菜单（下载/更多） */
   .pop{
@@ -626,6 +679,11 @@
 </div>
 
 <div class="toast" id="toast"></div>
+<div class="ackbar" id="ackBar" hidden>
+  <span class="t" id="ackTxt"></span>
+  <button id="ackOk">✓ 核过，下一条</button>
+  <button id="ackNo" title="先不标（关掉，稍后可再点清单里的 ✓）">×</button>
+</div>
 
 <script>
 "use strict";
@@ -849,6 +907,7 @@ async function openJob(id) {
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
+  hideAckBar();             // 「核过」条跟着任务走，绝不能标到上一个任务上
   S.undo = []; S.redo = [];  // 撤销栈按任务算，换任务不能带着上一份的
   updateUndoBar();
   closeIssuePop();
@@ -940,17 +999,63 @@ function renderIssueChip(auditKinds) {
   const n = (iss && iss.counts && iss.counts.total) || 0;
   if (!n) {
     chip.hidden = true;
+    chip.classList.remove("done");
     closeIssuePop();
     return;
   }
   const c = iss.counts;
+  const open = c.open === undefined ? n : c.open;
   const v = (S.cur && S.cur.summary && S.cur.summary.verify) || null;
   chip.hidden = false;
-  chip.textContent = n + " 处待核";
+  chip.classList.toggle("done", open === 0);
+  chip.textContent = open ? open + " 处待核" : "疑点已核完";
   chip.title = "低置信 " + c.low + " 行 · 被剔 " + c.dropped + " 行"
+    + " · 已核 " + (n - open) + "/" + n + " 处"
     + (v ? " · 逐行复核存疑 " + v.doubts + " 处" : "")
     + (auditKinds ? " · 另有 " + auditKinds + " 类整篇提醒" : "")
-    + "\n点开逐条核对";
+    + (open ? "\n点开逐条核对：核过一条就点它右边的 ✓" : "\n点开可回看，或清空核对记录重来");
+}
+
+/* 重算「还剩几处」：本地改标记后立刻更新，不为一颗勾重拉整张清单 */
+function recountIssues() {
+  const it = (S.issues && S.issues.items) || [];
+  const acked = it.filter((x) => x.acked).length;
+  if (S.issues && S.issues.counts) {
+    S.issues.counts.acked = acked;
+    S.issues.counts.open = it.length - acked;
+  }
+  renderIssueChip();
+}
+
+/* 标一条「已核」。这一步不跳转：人先看、后勾，顺序反了就成了走过场 */
+async function ackIssue(keys, on) {
+  const j = S.cur;
+  if (!j || !j.id || !keys || !keys.length) return;
+  const pop = $("#issuePop");
+  const keep = pop ? pop.scrollTop : 0;
+  let done = [];
+  try {
+    const r = await api("/api/jobs/" + j.id + "/issues/ack", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keys: keys, ack: on })
+    });
+    done = r.acked || keys;
+  } catch (e) {
+    toast("核对结果没存上：" + (e.message || e), true);
+    return;
+  }
+  const set = new Set(done);
+  ((S.issues && S.issues.items) || []).forEach((it) => {
+    if (set.has(it.key)) it.acked = on;
+  });
+  recountIssues();
+  if (pop && pop.classList.contains("on")) {
+    renderIssuePop();
+    pop.scrollTop = keep;
+  }
+  const left = ((S.issues && S.issues.counts) || {}).open || 0;
+  // 只说"标完了"，不说"都看过了"——批量标记时人可能一条都没打开
+  if (on && !left) toast("疑点全核完了（共 " + ((S.issues && S.issues.counts) || {}).total + " 处）");
 }
 
 async function loadIssues() {
@@ -965,12 +1070,34 @@ async function loadIssues() {
 
 function closeIssuePop() { const p = $("#issuePop"); if (p) p.classList.remove("on"); }
 
+/* 把清单贴到胶囊下面，并夹在视口里：窄窗口时不能让左边跑到屏幕外 */
+function placeIssuePop() {
+  const pop = $("#issuePop"), chip = $("#edIssue");
+  if (!pop || !chip || !pop.classList.contains("on")) return;
+  const r = chip.getBoundingClientRect();
+  const w = pop.offsetWidth || 440;
+  const h = pop.offsetHeight || 320;
+  let left = r.left;
+  const maxLeft = innerWidth - w - 12;
+  if (left > maxLeft) left = maxLeft;
+  if (left < 12) left = 12;
+  let top = r.bottom + 6;
+  if (top + h > innerHeight - 12) {
+    const up = r.top - h - 6;                 // 下面放不下就翻到胶囊上面
+    top = up >= 12 ? up : Math.max(12, innerHeight - h - 12);
+  }
+  pop.style.right = "auto";
+  pop.style.left = Math.round(left) + "px";
+  pop.style.top = Math.round(top) + "px";
+}
+
 function toggleIssuePop() {
   const pop = $("#issuePop");
   if (!pop) return;
   if (pop.classList.contains("on")) { closeIssuePop(); return; }
   renderIssuePop();
   pop.classList.add("on");
+  placeIssuePop();          // 宽度得先量得出来，所以放在显示之后
 }
 
 function renderIssuePop() {
@@ -980,15 +1107,30 @@ function renderIssuePop() {
   const c = iss.counts || { low: 0, dropped: 0 };
   const items = iss.items || [];
   const notes = iss.notes || [];
+  const acked = items.filter((x) => x.acked).length;
+  const open = items.length - acked;
   let h = '<div class="ih"><b style="color:#f0d089">疑点清单</b>'
     + "<span>低置信 " + c.low + "</span><span>被剔 " + c.dropped + "</span>"
-    + '<span class="grow"></span><span>点一条跳过去</span></div>';
+    + (items.length ? "<span>已核 " + acked + "/" + items.length + "</span>" : "")
+    + '<span class="grow"></span>'
+    + (items.length
+      ? (open
+        ? '<button class="ilink" data-act="all">全部标为已核</button>'
+        : '<button class="ilink" data-act="clear">清空核对记录</button>')
+      : "")
+    + "</div>";
   items.forEach((it, n) => {
-    h += '<button class="ii' + (it.kind === "dropped" ? " dropped" : "") + '" data-n="' + n + '">'
+    h += '<div class="ii' + (it.kind === "dropped" ? " dropped" : "")
+      + (it.acked ? " acked" : "") + '">'
+      + '<button class="go" data-n="' + n + '">'
       + '<div class="hd"><b>' + (it.kind === "dropped" ? "已剔除" : "低置信") + "</b>"
       + "<span>第 " + it.page + " 页</span>"
       + (it.kind === "low" ? "<span>" + Number(it.score).toFixed(2) + "</span>" : "")
-      + '</div><div class="tx">' + esc(it.text) + "</div></button>";
+      + (it.acked ? '<span class="ok">已核</span>' : "")
+      + '</div><div class="tx">' + esc(it.text) + "</div></button>"
+      + '<button class="ck" data-k="' + esc(it.key || "") + '" data-on="' + (it.acked ? "0" : "1") + '"'
+      + ' title="' + (it.acked ? "撤销「已核」，重新算作待核" : "这一处我看过了") + '">✓</button>'
+      + "</div>";
   });
   if (notes.length) {
     h += '<div class="sep"></div><div class="lab">整篇层面的提醒</div>';
@@ -998,9 +1140,22 @@ function renderIssuePop() {
   }
   if (!items.length && !notes.length) h += '<div class="empty">没有需要单独核对的疑点。</div>';
   pop.innerHTML = h;
-  $$("#issuePop .ii").forEach((b) => {
+  $$("#issuePop .ii .go").forEach((b) => {
     b.onclick = () => gotoIssue(items[+b.dataset.n]);
   });
+  $$("#issuePop .ii .ck").forEach((b) => {
+    b.onclick = () => ackIssue([b.dataset.k], b.dataset.on === "1");
+  });
+  const bulk = $("#issuePop .ilink");
+  if (bulk) {
+    bulk.onclick = () => {
+      if (bulk.dataset.act === "all") {
+        ackIssue(items.filter((x) => !x.acked).map((x) => x.key), true);
+      } else {
+        ackIssue(items.filter((x) => x.acked).map((x) => x.key), false);
+      }
+    };
+  }
 }
 
 /* 送到那一段：先翻左栏到那一页（好对照原图），再在右栏找含这段原文的段，
@@ -1028,12 +1183,50 @@ function gotoIssue(it) {
     }
     // 落点要说话：否则上一条提示还挂着，会让人以为点错了
     toast("已定位并选中：第 " + page + " 页「" + it.text.slice(0, 14) + "」");
+    showAckBar(it);
     return;
   }
   // 右栏没有这段：被剔掉的行本来就不在正文里，别装作找到了
   toast(it.kind === "dropped"
     ? "这行按页眉/页脚剔掉了，正文里本来就没有；已翻到第 " + page + " 页，对照左栏看要不要留"
     : "右栏没有这段原文（可能已被改写或并进别的段）；已翻到第 " + page + " 页", true);
+  showAckBar(it);   // 「看过一眼，确认不用管」也是一种核，得让人标得上
+}
+
+/* 「核过」条：清单一点就收起（不收就盖住刚选中的那段字），可收起之后
+   「看完了」就没地方落手，只好再点开清单找那一条——多两步，人就懒得标了。
+   这条常驻底部，核过之后自动跳到下一条未核的，核完自然消失。 */
+function showAckBar(it) {
+  S.lastIssue = it || null;
+  const bar = $("#ackBar");
+  if (!bar) return;
+  if (!it) { bar.hidden = true; return; }
+  $("#ackTxt").textContent = "第 " + (it.page || 1) + " 页「"
+    + String(it.text || "").slice(0, 18) + "」";
+  $("#ackOk").textContent = it.acked ? "✓ 取消标记，下一条" : "✓ 核过，下一条";
+  bar.hidden = false;
+}
+
+function hideAckBar() {
+  const bar = $("#ackBar");
+  if (bar) bar.hidden = true;
+  S.lastIssue = null;
+}
+
+async function ackCurrent() {
+  const it = S.lastIssue;
+  if (!it || !it.key) { hideAckBar(); return; }
+  const on = !it.acked;
+  hideAckBar();
+  await ackIssue([it.key], on);
+  if (!on) return;
+  // 顺着往下走：从这一条往后找下一条未核的；翻到底了再绕回最前面，
+  // 而不是每次都回到清单第一条——那会让人感觉一直在原地打转。
+  const items = (S.issues && S.issues.items) || [];
+  const at = items.findIndex((x) => x.key === it.key);
+  const next = items.slice(at + 1).find((x) => !x.acked)
+    || items.find((x) => !x.acked);
+  if (next) gotoIssue(next);
 }
 
 function renderPop() {
@@ -2473,6 +2666,8 @@ $("#edIssue").onclick = (e) => {
   e.stopPropagation();
   toggleIssuePop();
 };
+$("#ackOk").onclick = (e) => { e.stopPropagation(); ackCurrent(); };
+$("#ackNo").onclick = (e) => { e.stopPropagation(); hideAckBar(); };
 $("#edMore").onclick = (e) => {
   e.stopPropagation();
   const pop = $("#edPop");
@@ -2618,7 +2813,9 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("resize", () => {
   clearTimeout(window._rz);
-  window._rz = setTimeout(() => { autoGrowAll(); if (S.zoom === "page") applyZoom(); }, 200);
+  window._rz = setTimeout(() => {
+    autoGrowAll(); if (S.zoom === "page") applyZoom(); placeIssuePop();
+  }, 200);
 });
 
 bindDrop();

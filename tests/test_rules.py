@@ -982,7 +982,12 @@ class TestIssueNavigation(unittest.TestCase):
         ])
         out = server.Handler._issues(h, job)
         self.assertTrue(out["ok"])
-        self.assertEqual(out["counts"], {"total": 2, "low": 1, "dropped": 1})
+        self.assertEqual(out["counts"]["total"], 2)
+        self.assertEqual(out["counts"]["low"], 1)
+        self.assertEqual(out["counts"]["dropped"], 1)
+        self.assertEqual(out["counts"]["open"], 2)      # 还没人核过
+        self.assertEqual(out["counts"]["acked"], 0)
+        self.assertFalse(any(i["acked"] for i in out["items"]))
         # 按页、按行位置排：核对时顺着往下走，不用来回跳
         got = [(i["kind"], i["page"], i["text"]) for i in out["items"]]
         self.assertEqual(got, [("dropped", 1, "页眉行"), ("low", 2, "正文行")])
@@ -1027,6 +1032,151 @@ class TestIssueNavigation(unittest.TestCase):
         self.assertIn("hit.setSelectionRange", html)
         # 换任务要清掉上一个任务的清单
         self.assertIn("S.issues = null;", html)
+
+
+class TestIssueAck(unittest.TestCase):
+    """疑点要能标「已核」，而且标了要算数。
+
+    清单是照底稿现算的，不记进度的话刷新一次全回到未核——十几页的稿子核到
+    第 8 条去喝口水，回来又得从第 1 条找，于是人干脆不核。这里记「哪几条看过」，
+    底稿和成稿一概不碰；重跑 OCR（换了任务目录）也不该继承旧进度。
+    """
+
+    def _handler(self):
+        import server
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        return server, FakeH()
+
+    def _job(self, lines):
+        import json
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "base.json"), "w", encoding="utf-8") as f:
+            json.dump({"lines": lines}, f, ensure_ascii=False)
+        return type("J", (), {"base": os.path.join(d, "base.json"), "dir": d})()
+
+    LINES = [
+        {"page": 1, "text": "第一处低置信", "score": 0.42, "box": [10, 300, 300, 330]},
+        {"page": 1, "text": "页眉行", "score": 0.99, "box": [10, 10, 300, 40], "dropped": True},
+        {"page": 2, "text": "第二处低置信", "score": 0.61, "box": [10, 200, 300, 230]},
+        {"page": 2, "text": "干净行", "score": 0.99, "box": [10, 400, 300, 430]},
+    ]
+
+    def test_key_is_stable_and_unique(self):
+        """同一处疑点每次算出来的键必须一样，否则存的标记下次对不上。"""
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        a = server.Handler._issues(h, job)["items"]
+        b = server.Handler._issues(h, job)["items"]
+        self.assertEqual([i["key"] for i in a], [i["key"] for i in b])
+        self.assertEqual(len({i["key"] for i in a}), len(a))
+        # 页/框/文字任一不同就是另一处
+        k = server._issue_key
+        self.assertNotEqual(k("low", 1, [10, 300, 300, 330], "甲"),
+                            k("low", 2, [10, 300, 300, 330], "甲"))
+        self.assertNotEqual(k("low", 1, [10, 300, 300, 330], "甲"),
+                            k("low", 1, [10, 300, 300, 330], "乙"))
+
+    def test_ack_one_survives_a_reload(self):
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        it = server.Handler._issues(h, job)["items"][0]
+        out = server.Handler._ack_issues(h, job, {"keys": [it["key"]], "ack": True})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["counts"], {"total": 3, "open": 2, "acked": 1})
+        # 重新拉清单：标记还在，而且只落在这一条上
+        again = server.Handler._issues(h, job)
+        got = {i["text"]: i["acked"] for i in again["items"]}
+        self.assertEqual(got, {"页眉行": True, "第一处低置信": False, "第二处低置信": False})
+        self.assertEqual(again["counts"]["open"], 2)
+        # 记录单独存一个文件，底稿一个字节都不该动
+        self.assertTrue(os.path.isfile(os.path.join(job.dir, "issues_ack.json")))
+
+    def test_ack_then_unack(self):
+        """标错了要能撤：撤销必须真的把记录删掉，不是再写个 False 进去。"""
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        items = server.Handler._issues(h, job)["items"]
+        keys = [i["key"] for i in items]
+        server.Handler._ack_issues(h, job, {"keys": keys, "ack": True})
+        self.assertEqual(server.Handler._issues(h, job)["counts"]["open"], 0)
+        out = server.Handler._ack_issues(h, job, {"keys": [keys[0]], "ack": False})
+        self.assertEqual(out["counts"]["open"], 1)
+        ack = server._load_ack(job)
+        self.assertNotIn(keys[0], ack)
+        self.assertEqual(len(ack), 2)
+
+    def test_ack_all_and_clear(self):
+        """「全都看过了」按现算的清单落；清空要能回到一条未核都没标的状态。"""
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        out = server.Handler._ack_issues(h, job, {"all": True, "ack": True})
+        self.assertEqual(out["counts"]["total"], 3)
+        self.assertEqual(out["counts"]["open"], 0)
+        out = server.Handler._ack_issues(h, job, {"all": True, "ack": False})
+        self.assertEqual(out["counts"]["open"], 3)
+        self.assertEqual(server._load_ack(job), {})
+
+    def test_unknown_key_is_refused(self):
+        """前端换了任务、底稿重跑过，旧键写进去就是假进度——当场拒掉，别存脏数据。"""
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        out = server.Handler._ack_issues(h, job, {"keys": ["low:9:0,0:deadbeef"], "ack": True})
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], 409)
+        self.assertEqual(server._load_ack(job), {})
+
+    def test_empty_request_is_refused(self):
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        out = server.Handler._ack_issues(h, job, {"ack": True})
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], 400)
+
+    def test_no_base_is_refused(self):
+        server, h = self._handler()
+        job = type("J", (), {"base": os.path.join(ROOT, "no_such_base.json"),
+                             "dir": tempfile.gettempdir()})()
+        out = server.Handler._ack_issues(h, job, {"keys": ["x"], "ack": True})
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], 409)
+
+    def test_broken_ack_file_does_not_break_list(self):
+        """记录文件坏了就当没核过，不能因此让整张清单打不开。"""
+        server, h = self._handler()
+        job = self._job(self.LINES)
+        with open(os.path.join(job.dir, "issues_ack.json"), "w", encoding="utf-8") as f:
+            f.write("{ 这不是 json")
+        out = server.Handler._issues(h, job)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["counts"]["open"], 3)
+
+    def test_frontend_wiring(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("/issues/ack", html)
+        self.assertIn("function ackIssue", html)
+        self.assertIn("function ackCurrent", html)
+        self.assertIn("function showAckBar", html)
+        self.assertIn('id="ackBar"', html)
+        self.assertIn("function recountIssues", html)
+        # 换任务必须把「核过」条一起清掉，否则会标到上一个任务头上
+        self.assertIn("hideAckBar();             // 「核过」条跟着任务走", html)
+        # 胶囊要说还剩几处，不能核完了还亮着「N 处待核」
+        self.assertIn('chip.textContent = open ? open + " 处待核" : "疑点已核完"', html)
+        # 标一条不该顺手关掉整个清单（人还要接着往下核）
+        self.assertIn("pop.scrollTop = keep", html)
 
 
 class TestTableStructure(unittest.TestCase):
