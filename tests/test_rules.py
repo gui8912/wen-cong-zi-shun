@@ -455,5 +455,35 @@ class TestEditableFallback(unittest.TestCase):
         self.assertEqual(server.Handler._blocks_from_docx(None, job), [])
 
 
+class TestPaperTheme(unittest.TestCase):
+    """编辑台底色主题：预置色齐全、可自定义、能记住，且无 JS 时仍退化成纸白。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            cls.html = f.read()
+
+    def test_presets_present(self):
+        for k in ('paper', 'dark', 'eye', 'warm', 'custom'):
+            self.assertIn('"%s"' % k if k != "custom" else '"custom"', self.html)
+        for label in ("纸白", "夜间黑", "护眼绿", "护眼米黄"):
+            self.assertIn(label, self.html)
+
+    def test_choice_is_persisted(self):
+        self.assertIn('localStorage.setItem("wc.paper"', self.html)
+        self.assertIn('localStorage.getItem("wc.paper")', self.html)
+
+    def test_colors_degrade_without_js(self):
+        # 每个颜色变量都带兜底值，脚本没跑也不会白底白字
+        for name, fallback in (("--pp-bg", "#fbfaf6"), ("--pp-fg", "#17181b"),
+                               ("--pp-line", "#b9b9b9"), ("--pp-out", "#0a0d12")):
+            self.assertIn("var(%s,%s)" % (name, fallback), self.html)
+
+    def test_paper_fills_to_bottom(self):
+        # 右栏纵向 flex + 纸张 flex:1，短文档时不留黑边
+        self.assertIn("#rightScroll{padding:0;display:flex;flex-direction:column}", self.html)
+        self.assertIn("flex:1 0 auto", self.html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

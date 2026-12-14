@@ -161,25 +161,38 @@
 
   .ed-body{flex:1;display:grid;grid-template-columns:var(--lw,50%) 6px minmax(0,1fr);min-height:0}
   .ed-left,.ed-right{display:flex;flex-direction:column;min-width:0;min-height:0}
-  .ed-right{background:#0a0d12}
+  .ed-right{background:var(--pp-out,#0a0d12)}
   /* 只看结果：左栏整列收掉，右侧吃满整个窗口 */
   .ed.solo .ed-body{grid-template-columns:minmax(0,1fr)}
   .ed.solo .ed-left,.ed.solo .ed-split{display:none}
   .ed.solo .paper{width:min(100%,1320px)}
   .ed-bar{
     flex:none;height:34px;display:flex;align-items:center;gap:10px;padding:0 10px;
-    border-bottom:1px solid var(--line);background:#12171e;font-size:11.5px;color:var(--dim);
+    border-bottom:1px solid var(--pp-bar-line,var(--line));
+    background:var(--pp-bar,#12171e);font-size:11.5px;color:var(--pp-bar-dim,var(--dim));
   }
-  .ed-bar b{color:#dfe6f0;font-weight:600;font-size:12px}
-  .ed-bar .pg{font-variant-numeric:tabular-nums;color:#aab6c6;background:#1a212b;border:1px solid var(--line);
+  .ed-bar b{color:var(--pp-bar-fg,#dfe6f0);font-weight:600;font-size:12px}
+  .ed-bar .pg{font-variant-numeric:tabular-nums;color:var(--pp-bar-fg,#aab6c6);
+    background:var(--pp-pg-bg,#1a212b);border:1px solid var(--pp-bar-line,var(--line));
     border-radius:6px;padding:0 7px;font-size:11.5px}
   .ed-bar .chk{display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;white-space:nowrap}
   .ed-bar .chk input{accent-color:var(--accent);margin:0}
-  .ed-bar select{padding:2px 5px;border-radius:6px;font-size:11.5px}
-  .ed-bar .dim{color:var(--dim2);font-size:11.5px;white-space:nowrap}
+  .ed-bar select{padding:2px 5px;border-radius:6px;font-size:11.5px;
+    background:var(--pp-pg-bg,#0f141b);color:var(--pp-bar-fg,var(--text));
+    border:1px solid var(--pp-bar-line,var(--line))}
+  .ed-bar .dim{color:var(--pp-bar-dim,var(--dim2));font-size:11.5px;white-space:nowrap}
+  /* 底色色块：点一下即自定义，选完自动记住 */
+  .csw{
+    flex:none;width:22px;height:20px;padding:0;border:1px solid var(--pp-bar-line,#3a4657);
+    border-radius:5px;background:transparent;cursor:pointer;
+  }
+  .csw::-webkit-color-swatch-wrapper{padding:0}
+  .csw::-webkit-color-swatch{border:0;border-radius:4px}
   .ed-scroll{flex:1;overflow:auto;min-height:0}
-  #leftScroll{background:#0b0f14;padding:10px 12px 60px}
-  #rightScroll{padding:0 0 80px}
+  .ed-scroll::-webkit-scrollbar-thumb{background:var(--pp-scroll,#2b3440)}
+  #leftScroll{background:var(--pp-out2,#0b0f14);padding:10px 12px 60px}
+  /* 右栏是纵向 flex：内容少时纸张自动撑到窗口底部，不留黑边 */
+  #rightScroll{padding:0;display:flex;flex-direction:column}
 
   .ed-split{
     cursor:col-resize;background:#12171e;border-left:1px solid var(--line);border-right:1px solid var(--line);
@@ -195,12 +208,12 @@
   .pglist{display:flex;flex-direction:column;gap:14px;align-items:center}
   .pgshot{width:calc(var(--zw,1) * 100%);max-width:100%;flex:none;transition:box-shadow .15s}
   .pgshot .pgnum{
-    font-size:11px;color:var(--dim2);margin:0 0 5px 2px;font-variant-numeric:tabular-nums;
+    font-size:11px;color:var(--pp-bar-dim,var(--dim2));margin:0 0 5px 2px;font-variant-numeric:tabular-nums;
   }
-  .pgshot.on .pgnum{color:#9dc0ff}
+  .pgshot.on .pgnum{color:var(--pp-accent,#9dc0ff)}
   .pgwrap{
-    position:relative;aspect-ratio:var(--pg-ar,1/1.414);background:#151a20;border-radius:4px;
-    box-shadow:0 2px 14px rgba(0,0,0,.45);outline:1px solid #232b36;
+    position:relative;aspect-ratio:var(--pg-ar,1/1.414);background:var(--pp-pgwrap,#151a20);border-radius:4px;
+    box-shadow:0 2px 14px rgba(0,0,0,.45);outline:1px solid var(--pp-bar-line,#232b36);
   }
   .pgshot.on .pgwrap{outline-color:var(--accent);box-shadow:0 2px 18px rgba(79,140,255,.28)}
   .pgwrap img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;border-radius:4px}
@@ -212,17 +225,18 @@
 
   /* 右：可编辑的"纸"——单栏时尽量宽，双栏时按栏宽铺满 */
   .paper{
-    width:min(100%,1040px);margin:0 auto 30px;background:var(--paper);color:#17181b;
-    border-radius:0 0 3px 3px;box-shadow:0 6px 30px rgba(0,0,0,.5);
-    padding:34px 40px 70px;min-height:calc(100% - 24px);
+    width:min(100%,1040px);flex:1 0 auto;align-self:center;margin:0;
+    background:var(--pp-bg,#fbfaf6);color:var(--pp-fg,#17181b);
+    border-radius:0 0 3px 3px;box-shadow:var(--pp-shadow,0 6px 30px rgba(0,0,0,.5));
+    padding:34px 40px 70px;
     font:15.5px/1.95 "SimSun","Songti SC",serif;
   }
-  .paper .ph{color:#8a8f99;text-align:center;padding:60px 10px;font:13px/1.8 "Microsoft YaHei",sans-serif}
-  .paper .ph.bad{color:#b4322f}
+  .paper .ph{color:var(--pp-dim,#8a8f99);text-align:center;padding:60px 10px;font:13px/1.8 "Microsoft YaHei",sans-serif}
+  .paper .ph.bad{color:var(--pp-bad,#b4322f)}
   .blk{position:relative;margin:0 0 2px}
   .blk:hover:after{
     content:"第 " attr(data-page) " 页";position:absolute;right:-46px;top:4px;
-    font:10px/1.5 "Microsoft YaHei",sans-serif;color:#b9bec8;white-space:nowrap;
+    font:10px/1.5 "Microsoft YaHei",sans-serif;color:var(--pp-dim,#b9bec8);white-space:nowrap;
   }
   .blk.h1,.blk.h2,.blk.h3,.blk.h4{font-family:"Microsoft YaHei","PingFang SC",sans-serif;font-weight:700;margin:.85em 0 .45em}
   .blk.h1 .edp{font-size:19px}
@@ -233,25 +247,27 @@
   /* 编辑控件平时"隐形"，看起来就是成稿正文；hover/聚焦才露出框 */
   .edp{
     display:block;width:100%;border:1px solid transparent;border-radius:5px;background:transparent;
-    color:#17181b;font:inherit;line-height:inherit;padding:1px 4px;margin:0 -5px;resize:none;
+    color:var(--pp-fg,#17181b);font:inherit;line-height:inherit;padding:1px 4px;margin:0 -5px;resize:none;
     overflow:hidden;text-indent:inherit;font-family:inherit;
   }
-  .edp:hover{background:#f2f0e9;border-color:#e0ddd2}
-  .edp:focus{outline:none;background:#fff;border-color:#9db8dd;box-shadow:0 0 0 3px rgba(79,140,255,.14)}
-  .blk.me .edp{background:#fffbe9;border-color:#e8d79a}
-  .blk.me .edp:focus{background:#fff;border-color:#9db8dd;box-shadow:0 0 0 3px rgba(79,140,255,.14)}
+  .edp:hover{background:var(--pp-hover,#f2f0e9);border-color:var(--pp-hover-line,#e0ddd2)}
+  .edp:focus{outline:none;background:var(--pp-focus,#fff);border-color:var(--pp-focus-line,#9db8dd);
+    box-shadow:0 0 0 3px var(--pp-ring,rgba(79,140,255,.14))}
+  .blk.me .edp{background:var(--pp-me,#fffbe9);border-color:var(--pp-me-line,#e8d79a)}
+  .blk.me .edp:focus{background:var(--pp-focus,#fff);border-color:var(--pp-focus-line,#9db8dd);
+    box-shadow:0 0 0 3px var(--pp-ring,rgba(79,140,255,.14))}
 
   .tblwrap{margin:10px 0;overflow-x:auto}
   .paper table{border-collapse:collapse;width:100%;font:13px/1.6 "Microsoft YaHei",sans-serif}
-  .paper td{border:1px solid #b9b9b9;padding:0;vertical-align:top;min-width:104px}
+  .paper td{border:1px solid var(--pp-line,#b9b9b9);padding:0;vertical-align:top;min-width:104px}
   .edc{
-    display:block;width:100%;border:0;background:transparent;color:#17181b;resize:none;overflow:hidden;
+    display:block;width:100%;border:0;background:transparent;color:var(--pp-fg,#17181b);resize:none;overflow:hidden;
     font:13px/1.6 "Microsoft YaHei",sans-serif;padding:5px 8px;outline:none;
     box-sizing:border-box;white-space:pre-wrap;word-break:break-word;
   }
-  .edc:hover{background:#f2f0e9}
-  .edc:focus{background:#fff;box-shadow:inset 0 0 0 2px #7aa2d0}
-  .blk.me .edc{background:#fffbe9}
+  .edc:hover{background:var(--pp-hover,#f2f0e9)}
+  .edc:focus{background:var(--pp-focus,#fff);box-shadow:inset 0 0 0 2px var(--pp-focus-line,#7aa2d0)}
+  .blk.me .edc{background:var(--pp-me,#fffbe9)}
 
   .ed-foot{
     flex:none;height:34px;display:flex;align-items:center;gap:14px;padding:0 14px;
@@ -285,6 +301,9 @@
   .pop .lab{font-size:10.5px;color:var(--dim2);padding:5px 10px 2px;letter-spacing:.4px}
   .popwrap{position:relative}
 
+  @media (max-width:1180px){
+    #rTip{display:none}
+  }
   @media (max-width:900px){
     .app{grid-template-columns:1fr;grid-template-rows:auto 1fr}
     .side{border-right:0;border-bottom:1px solid var(--line);max-height:46vh}
@@ -444,6 +463,15 @@
         <span class="dim" id="rTip">点字即改，改完保存</span>
         <div class="grow"></div>
         <span class="dim" id="rStat"></span>
+        <label class="dim" for="paperSel" title="对照区与识别结果的底色，选过就记住">底色</label>
+        <select id="paperSel" title="对照区与识别结果的底色（记住选择）">
+          <option value="paper">纸白</option>
+          <option value="dark">夜间黑</option>
+          <option value="eye">护眼绿</option>
+          <option value="warm">护眼米黄</option>
+          <option value="custom">自定义</option>
+        </select>
+        <input type="color" class="csw" id="paperColor" value="#fbfaf6" title="自定义底色（拖一下即生效，自动记住）">
         <label class="chk"><input type="checkbox" id="followChk" checked> 跟随原文档</label>
       </div>
       <div class="ed-scroll" id="rightScroll">
@@ -464,7 +492,7 @@ const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"
 const S = {
   upload: null, jobs: [], cur: null, es: null, evCursor: 0,
   blocks: null, byI: {}, dirty: 0, page: 1, pages: 0,
-  ovOn: false, zoom: "fit", syncLock: 0, loaded: false,
+  ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
 };
 
 function toast(msg, bad) {
@@ -1129,6 +1157,127 @@ function bindSplit() {
   if (saved) body.style.setProperty("--lw", saved);
 }
 
+
+/* ---------------- 底色主题：纸白 / 夜间黑 / 护眼 / 自定义 ----------------
+   颜色全部落到 #editorView 的 CSS 变量上（CSS 里对应 var(--pp-*, 默认值)），
+   所以换色只是换一组变量，不动任何布局；选择写进 localStorage，下次打开照旧。 */
+const PAPER_PRESETS = {
+  paper: {label:"纸白", bg:"#fbfaf6", scheme:"light",
+    v:{out:"#0a0d12", out2:"#0b0f14", bar:"#12171e", barFg:"#dfe6f0", barDim:"#8b95a5",
+       pgBg:"#1a212b", barLine:"#242c38", pgwrap:"#151a20", shadow:"0 6px 30px rgba(0,0,0,.5)"}},
+  dark: {label:"夜间黑", bg:"#17191f", scheme:"dark",
+    v:{out:"#101216", out2:"#0c0e12", bar:"#15181d", barFg:"#e3e8f0", barDim:"#8b95a5",
+       pgBg:"#1f242c", barLine:"#272e3a", pgwrap:"#151a20", shadow:"0 6px 30px rgba(0,0,0,.6)"}},
+  eye: {label:"护眼绿", bg:"#c8e0c8", scheme:"light",
+    v:{out:"#a8c5a9", out2:"#9cba9d", bar:"#bcd6bd", barFg:"#1c2a1d", barDim:"#405641",
+       pgBg:"#e6f2e6", barLine:"#a5c1a7", pgwrap:"#dcebdc", shadow:"0 4px 18px rgba(0,0,0,.16)"}},
+  warm: {label:"护眼米黄", bg:"#f2e8d5", scheme:"light",
+    v:{out:"#d7cbb3", out2:"#cdc1a8", bar:"#e7dcc6", barFg:"#2b2619", barDim:"#5d5441",
+       pgBg:"#fbf5e8", barLine:"#d5c8af", pgwrap:"#f6efdf", shadow:"0 4px 18px rgba(0,0,0,.16)"}},
+};
+
+function hexToRgb(h) {
+  let t = String(h || "").replace("#", "").trim();
+  if (t.length === 3) t = t.split("").map((c) => c + c).join("");
+  const n = parseInt(t, 16);
+  if (!/^[0-9a-f]{6}$/i.test(t) || isNaN(n)) return [251, 250, 246];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHex(r, g, b) {
+  return "#" + [r, g, b].map((x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0")).join("");
+}
+/* t>0 往白里混，t<0 往黑里压 */
+function shade(hex, t) {
+  const [r, g, b] = hexToRgb(hex);
+  const f = (c) => (t >= 0 ? c + (255 - c) * t : c * (1 + t));
+  return rgbToHex(f(r), f(g), f(b));
+}
+function relLum(hex) {
+  const [r, g, b] = hexToRgb(hex);
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function applyPaper(k, bg, quiet) {
+  const preset = PAPER_PRESETS[k];
+  const base = preset ? preset.bg : (bg || "#fbfaf6");
+  const scheme = preset ? preset.scheme : (relLum(base) >= 0.55 ? "light" : "dark");
+  const light = scheme === "light";
+  const root = $("#editorView");
+  const set = (n, v) => root.style.setProperty(n, v);
+
+  set("--pp-bg", base);
+  if (light) {
+    set("--pp-fg", "#17181b");
+    set("--pp-dim", "rgba(20,22,26,.45)");
+    set("--pp-bad", "#a8322f");
+    set("--pp-line", "rgba(0,0,0,.26)");
+    set("--pp-hover", shade(base, -0.05));
+    set("--pp-hover-line", "rgba(0,0,0,.16)");
+    set("--pp-focus", shade(base, 0.62));
+    set("--pp-focus-line", "#8fb0d8");
+    set("--pp-ring", "rgba(79,140,255,.16)");
+    set("--pp-me", "rgba(255,204,77,.42)");
+    set("--pp-me-line", "rgba(190,140,20,.6)");
+    set("--pp-accent", "#2b62c4");
+    set("--pp-scroll", "rgba(0,0,0,.20)");
+  } else {
+    set("--pp-fg", "#e6eaf2");
+    set("--pp-dim", "rgba(230,234,242,.42)");
+    set("--pp-bad", "#f08a86");
+    set("--pp-line", "rgba(255,255,255,.17)");
+    set("--pp-hover", shade(base, 0.07));
+    set("--pp-hover-line", "rgba(255,255,255,.22)");
+    set("--pp-focus", shade(base, 0.16));
+    set("--pp-focus-line", "#6f9ad6");
+    set("--pp-ring", "rgba(120,170,255,.18)");
+    set("--pp-me", "rgba(234,179,8,.14)");
+    set("--pp-me-line", "rgba(234,179,8,.42)");
+    set("--pp-accent", "#9dc0ff");
+    set("--pp-scroll", "#2b3440");
+  }
+
+  if (preset) {
+    const v = preset.v;
+    set("--pp-out", v.out); set("--pp-out2", v.out2);
+    set("--pp-bar", v.bar); set("--pp-bar-fg", v.barFg);
+    set("--pp-bar-dim", v.barDim); set("--pp-pg-bg", v.pgBg);
+    set("--pp-bar-line", v.barLine); set("--pp-pgwrap", v.pgwrap);
+    set("--pp-shadow", v.shadow);
+  } else if (light) {
+    set("--pp-out", shade(base, -0.14)); set("--pp-out2", shade(base, -0.20));
+    set("--pp-bar", shade(base, -0.07)); set("--pp-bar-fg", "#1c1f24");
+    set("--pp-bar-dim", "rgba(28,31,36,.55)"); set("--pp-pg-bg", shade(base, 0.45));
+    set("--pp-bar-line", shade(base, -0.20)); set("--pp-pgwrap", shade(base, -0.06));
+    set("--pp-shadow", "0 4px 18px rgba(0,0,0,.16)");
+  } else {
+    set("--pp-out", shade(base, -0.42)); set("--pp-out2", shade(base, -0.52));
+    set("--pp-bar", shade(base, -0.20)); set("--pp-bar-fg", "#e6eaf2");
+    set("--pp-bar-dim", "rgba(230,234,242,.5)"); set("--pp-pg-bg", shade(base, 0.12));
+    set("--pp-bar-line", shade(base, 0.16)); set("--pp-pgwrap", shade(base, -0.08));
+    set("--pp-shadow", "0 6px 30px rgba(0,0,0,.6)");
+  }
+
+  const store = { k: preset ? k : "custom", bg: preset ? "" : base };
+  S.paper = store;
+  try { localStorage.setItem("wc.paper", JSON.stringify(store)); } catch (_) {}
+  const sel = $("#paperSel"), csw = $("#paperColor");
+  if (sel) sel.value = store.k;
+  if (csw) csw.value = /^#[0-9a-f]{6}$/i.test(base) ? base : "#fbfaf6";
+  if (!quiet) toast("底色：" + (preset ? preset.label : "自定义 " + base.toUpperCase()));
+}
+
+function initPaper() {
+  let st = null;
+  try { st = JSON.parse(localStorage.getItem("wc.paper")); } catch (_) {}
+  if (st && (st.k === "custom" ? /^#[0-9a-f]{6}$/i.test(st.bg || "") : !!PAPER_PRESETS[st.k])) {
+    applyPaper(st.k, st.bg, true);
+    return;
+  }
+  // 首次进来跟随系统深色偏好，之后一律以用户选过的为准
+  const sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  applyPaper(sysDark ? "dark" : "paper", "", true);
+}
+
 /* ---------------- 实时 ---------------- */
 function attach() {
   if (S.es) S.es.close();
@@ -1181,6 +1330,9 @@ $("#ovChk").onchange = (e) => {
   else $$(".ovl").forEach((s) => (s.innerHTML = ""));
 };
 $("#zoomSel").onchange = applyZoom;
+$("#paperSel").onchange = (e) => applyPaper(e.target.value, "", false);
+$("#paperColor").oninput = (e) => applyPaper("custom", e.target.value, true);
+$("#paperColor").onchange = (e) => applyPaper("custom", e.target.value, false);
 $("#followChk").onchange = () => {};
 $("#leftScroll").addEventListener("scroll", () => {
   clearTimeout(onLeftScroll._h);
@@ -1213,6 +1365,7 @@ window.addEventListener("resize", () => {
 bindDrop();
 bindPaste();
 bindSplit();
+initPaper();
 health();
 loadJobs();
 setInterval(() => { if ($("#editorView").hidden) loadJobs(); }, 5000);
