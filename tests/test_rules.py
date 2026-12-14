@@ -643,6 +643,88 @@ class TestOcrRegion(unittest.TestCase):
         self.assertIn("box.get(timeout=timeout)", srv)
 
 
+    def test_region_split_multi_paragraphs(self):
+        """框住含几段的区域时，必须按版式切段，不能拼成一长条。
+
+        以前 _paras 只是 "".join(行)：一个框圈住三段，写进右栏就是一整段，
+        用户说的"自己框选后结果不会自动排版（换行）"就是这个。
+        """
+        def mk(texts, ys, x0=50, x1=600):
+            return [{"box": [x0, y, x1, y + 24], "text": t, "score": 0.99, "lines": []}
+                    for t, y in zip(texts, ys)]
+
+        items = mk(["第一段第一行，这段还没写完", "第一段第二行。",
+                    "第二段第一行，换段了", "第二段第二行结束。"], [100, 130, 200, 230])
+        paras = self.R._paras_of(items, [0, 0, 700, 400])
+        self.assertEqual(len(paras), 2)
+        self.assertTrue(paras[0].startswith("第一段第一行"))
+        self.assertTrue(paras[1].startswith("第二段第一行"))
+        # 段内的行仍要接起来（段落里不带行内断行）
+        self.assertNotIn("\n", paras[0])
+
+    def test_region_keeps_one_paragraph_whole(self):
+        """行距正常的两行是同一段：不能因为切成"每行一段"又走向另一个极端。"""
+        items = [{"box": [50, y, 600, y + 24], "text": t, "score": 0.99, "lines": []}
+                 for t, y in zip(["一段第一行，没写完", "一段第二行结束。"], [100, 130])]
+        paras = self.R._paras_of(items, [0, 0, 700, 400])
+        self.assertEqual(len(paras), 1)
+        self.assertEqual(paras[0], "一段第一行，没写完一段第二行结束。")
+
+    def test_whole_page_box_drops_running_header(self):
+        """几乎盖住整页的框 = 整页重来：页眉要按整页那套规矩剔掉。
+
+        否则 wipe 模式会把页眉并进第一段（实测"需要考虑两个方面注册体系核查工作特点"），
+        成稿和整页直出的结果不一致；只框页眉那一小块时反过来必须保留——那是用户特意圈的。
+        """
+        def ln(t, y0, y1):
+            return {"box": [50, y0, 600, y1], "text": t, "score": 0.99, "lines": []}
+
+        items = [ln("需要考虑两个方面", 12, 40),          # 页眉
+                 ln("注册体系核查工作特点", 60, 88),
+                 ln("器械上市注册中一个环节，监管部门对申请人注册申报承", 104, 131),
+                 ln("诺的实地确证，技术支持审评审批决策。", 140, 167),
+                 ln("桌面审评与现场核查结合，加大上市前风险管控力度，降", 182, 209),
+                 ln("低上市产品质量安全风险，提升监管效能。", 219, 246)]
+        full = self.R._paras_of(items, [20, 10, 980, 425], page_size=(1004, 431))
+        self.assertFalse(any("需要考虑两个方面" in p for p in full), full)
+        small = self.R._paras_of(items, [20, 5, 980, 45], page_size=(1004, 431))
+        self.assertTrue(any("需要考虑两个方面" in p for p in small), small)
+
+    def test_covers_page_threshold(self):
+        self.assertTrue(self.R._covers_page([0, 0, 900, 400], 1004, 431))
+        self.assertFalse(self.R._covers_page([0, 0, 900, 200], 1004, 431))
+        self.assertFalse(self.R._covers_page([0, 0, 900, 400], 0, 431))
+
+    def test_whole_page_box_uses_base_dropped_rows(self):
+        """整页框重来时，底稿判过的页眉页脚要按同一结论剔掉。
+
+        实测：底稿把 y=12..40 的"需要考虑两个方面"判成页眉丢了，框选重识别拿到的
+        行框是 y=25..45，靠页面位置阈值差一点点就漏网，于是页眉被并进第一段。
+        所以直接拿底稿的 dropped 框做参考，不再重新猜一遍。
+        """
+        items = [{"box": [55, 25, 226, 45], "text": "需要考虑两个方面", "score": 1.0, "lines": []},
+                 {"box": [56, 67, 289, 94], "text": "注册体系核查工作特点", "score": 1.0, "lines": []},
+                 {"box": [94, 109, 644, 136], "text": "器械上市注册中一个环节，监管部门对申请人", "score": 1.0, "lines": []},
+                 {"box": [112, 144, 481, 172], "text": "注册申报承诺的实地确证。", "score": 1.0, "lines": []}]
+        drops = [[50.0, 12.0, 222.0, 40.0]]
+        ps = self.R._paras_of(items, [30, 25, 985, 428], page_size=(1004, 431), drop_boxes=drops)
+        self.assertFalse(any("需要考虑两个方面" in p for p in ps), ps)
+        self.assertTrue(any(p.startswith("注册体系核查工作特点") for p in ps), ps)
+
+    def test_region_output_carries_paras(self):
+        """接口要一直带着 paras：前端靠它决定分几段写回右栏。"""
+        with open(os.path.join(ROOT, "scripts", "ocr_region.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"paras": paras', src)
+        self.assertIn("lines_to_paragraphs", src)
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        # 多段框逐段落位，而不是把整串塞进一个输入框
+        self.assertIn("function ovParas", html)
+        self.assertIn("function fillParasFrom", html)
+        self.assertIn("paras.length > 1", html)
+        self.assertIn("已按段落分开写", html)
+
     def test_wipe_mode_is_optional_and_reversible(self):
         """清空右栏必须是可选的一种模式，不能替用户做主，而且必须能撤销。
 
@@ -673,6 +755,97 @@ class TestOcrRegion(unittest.TestCase):
         # 定位不到不再丢进面板了事：补到本页末尾，且重复的不补
         self.assertIn("function appendToPageEnd", html)
         self.assertIn("const dup = nn.length > 4", html)
+
+
+class TestEditIndent(unittest.TestCase):
+    """编辑台回车：新起的一行要缩进两字，而且导出不能变成四字。
+
+    根因是 textarea 的 text-indent 只作用于整段第一行，回车后是段内换行（w:br），
+    新行顶格。所以分两头修：编辑时给新行垫两个全角空格，导出时按行拆成真段落、
+    去掉行首空白，缩进交给样式。
+    """
+
+    def test_body_lines_split_and_strip(self):
+        self.assertEqual(docx_style.body_lines("甲\n\u3000\u3000乙"), ["甲", "乙"])
+        self.assertEqual(docx_style.body_lines("甲\r\n\r\n乙  "), ["甲", "乙"])
+        self.assertEqual(docx_style.body_lines(""), [])
+        # 段内的正常空格不动，只清行首行尾
+        self.assertEqual(docx_style.body_lines(" 甲 乙 "), ["甲 乙"])
+
+    def test_enter_makes_two_indented_paragraphs(self):
+        from docx import Document
+        from docx.oxml.ns import qn
+        d = Document()
+        docx_style.apply_page(d)
+        docx_style.apply_styles(d)
+        docx_style.add_body(d, "第一段文字\n\u3000\u3000第二段文字")
+        texts = [p.text for p in d.paragraphs if p.text.strip()]
+        self.assertEqual(texts, ["第一段文字", "第二段文字"])
+        for p in d.paragraphs:
+            if not p.text.strip():
+                continue
+            ind = p._p.pPr.find(qn("w:ind"))
+            self.assertIsNotNone(ind)
+            # 200 = 2 字符；垫进去的全角空格已被去掉，不会叠成四字
+            self.assertEqual(ind.get(qn("w:firstLineChars")), "200")
+
+    def test_markdown_splits_too(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            p = os.path.join(tmp, "a.md")
+            md_out.write_markdown([P.Block(y0=0.0, kind="para", text="甲\n\u3000\u3000乙")], p)
+            with open(p, encoding="utf-8") as f:
+                txt = f.read()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(txt.strip(), "甲\n\n乙")
+
+    def test_saved_edit_rebuilds_two_paragraphs(self):
+        """保存修订那条真实链路：改字 → apply_edits → write_docx，回车也要成为两段。"""
+        import apply_edits as A
+        blocks = [{"kind": "para", "page": 1, "text": "原文一段"}]
+        A.apply_edits(blocks, {"paras": {"0": "甲段文字\n\u3000\u3000乙段文字"}})
+        self.assertEqual(blocks[0]["text"], "甲段文字\n\u3000\u3000乙段文字")
+        tmp = tempfile.mkdtemp()
+        try:
+            out = os.path.join(tmp, "o.docx")
+            P.write_docx(A.to_blocks(blocks), out)
+            from docx import Document
+            texts = [p.text for p in Document(out).paragraphs if p.text.strip()]
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(texts, ["甲段文字", "乙段文字"])
+
+    def test_frontend_enter_indents(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn("function edpEnterIndent", html)
+        self.assertIn('const ins = "\\n\\u3000\\u3000";', html)
+        self.assertIn('addEventListener("keydown", edpEnterIndent)', html)
+        # 标题块不该缩进；表格格不走这条路
+        self.assertIn('blk.classList.contains("p")', html)
+        # Shift/Ctrl+Enter 是用户的换行自由，不能抢
+        self.assertIn("e.shiftKey || e.ctrlKey", html)
+
+
+class TestOverlayDefaultOff(unittest.TestCase):
+    """进任务时识别框必须是关的，而且开关只有一个入口。
+
+    复选框是浏览器会记状态的控件（刷新/回退会恢复勾选），
+    一旦它和 S.ovOn 各说各话，用户看到的就是"一进来框就是开着的"。
+    """
+
+    def test_single_switch_and_default_off(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="ovChk" autocomplete="off"', html)
+        self.assertIn("function setOvOn", html)
+        self.assertIn("setOvOn(false);", html)           # 进任务一律先关
+        self.assertIn("setOvOn(e.target.checked)", html)
+        self.assertIn("ovOn: false", html)               # 初始值也是关
+        # 关掉时把叠加层、结果面板、已选框一起清干净，别留半截状态
+        self.assertIn('s.classList.remove("act")', html)
+        self.assertIn("S.ovMiss = [];", html)
 
 
 class TestClearJobs(unittest.TestCase):

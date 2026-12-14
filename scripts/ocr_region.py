@@ -13,8 +13,12 @@
   python ocr_region.py --serve      # 每行一个请求 JSON，回一行结果 JSON
   请求：{"pdf":"...","page":1,"dpi":420,"skew":0,"boxes":[[x0,y0,x1,y1],...]}
 输出：
-  {"ok":true,"page":1,"dpi":420,"items":[{"box":[..],"text":"..","score":0.99,
-    "lines":[{"text":"..","score":..,"box":[..]}]}]}
+  {"ok":true,"page":1,"dpi":420,"items":[{"box":[..],"text":"..","paras":["..",".."],
+    "score":0.99,"lines":[{"text":"..","score":..,"box":[..]}]}]}
+
+段落：框里识别出的行会用整页转换同一套断行规则（行距/缩进/行末标点/右边界）
+重新聚成段落，paras 就是这些段，text 是它们首尾相接的全文（兼容老调用方）。
+只拼行不聚段的话，一个框圈住三段的区域会被挤成一整段，段落结构就没了。
 """
 import argparse
 import contextlib
@@ -37,7 +41,8 @@ if ENGINE_DIR and os.path.isdir(ENGINE_DIR) and ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pdf_to_word import CANON_DPI, _as_list, _render, build_ocr  # noqa: E402
+from pdf_to_word import (CANON_DPI, Line, _as_list, _drop_header_footer, _render,
+                         _xycut_columns, build_ocr, lines_to_paragraphs)  # noqa: E402
 import deskew  # noqa: E402
 
 _OCR = None
@@ -110,7 +115,64 @@ def _sort_lines(items):
     return sorted(items, key=lambda it: (round(it["box"][1] / tol), it["box"][0]))
 
 
-def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray"):
+def _as_lines(items):
+    """识别出的行 -> Line，交给整页同一套聚段规则用。"""
+    out = []
+    for it in items:
+        x0, y0, x1, y1 = it["box"]
+        out.append(Line(page=1, text=it["text"], x0=x0, y0=y0, x1=x1, y1=y1,
+                        score=it.get("score") or 0.0))
+    return out
+
+
+def _paras_of(items, box=None, page_size=None, drop_boxes=None):
+    """框里的行按段落切开，返回段落文本列表。
+
+    以前这里只是 "".join(所有行)：框圈住含几段的区域时，出来的是一长条
+    没有段落边界的文字，写进右栏等于把排版毁了。这里复用整页转换的
+    lines_to_paragraphs（行距众数 + 缩进 + 行末标点 + 右边界参差度），
+    框内成段的口径与整页直出完全一致。
+    """
+    lns = _as_lines(items)
+    if not lns:
+        return []
+    med = float(np.median([ln.y1 - ln.y0 for ln in lns])) or 20.0
+    # 框几乎盖住整页时，它等价于"整页重来"：页眉页脚按整页那套规矩剔掉，
+    # 否则 wipe 模式下页眉会被并进第一段，成稿和整页直出的结果对不上。
+    if box and page_size and _covers_page(box, *page_size):
+        if drop_boxes:
+            # 底稿已经判过哪些行是页眉页脚，重来不该判出第二套结论
+            lns = [ln for ln in lns if not _near_any(ln, drop_boxes)]
+        _drop_header_footer(lns, float(page_size[1]))
+        lns = [ln for ln in lns if not ln.drop]
+    if box and len(lns) >= 10:
+        # 框横跨双栏时先切栏，否则左右栏会按 y 交错读成一句话
+        _xycut_columns(lns, max(1.0, box[2] - box[0]), max(1.0, box[3] - box[1]))
+    return [b.text for b in lines_to_paragraphs(lns, med) if (b.text or "").strip()]
+
+
+def _near_any(ln, boxes, pad: float = 6.0) -> bool:
+    """这一行的中心是否落在某个给定框里（用中心点判定，抗框边抖动）。"""
+    cx = (ln.x0 + ln.x1) / 2.0
+    cy = (ln.y0 + ln.y1) / 2.0
+    for b in boxes:
+        if b[0] - pad <= cx <= b[2] + pad and b[1] - pad <= cy <= b[3] + pad:
+            return True
+    return False
+
+
+def _covers_page(box, page_w, page_h) -> bool:
+    """框是不是（基本）盖住了整页：只在这时套用页眉页脚的全局判定。"""
+    try:
+        pw, ph = float(page_w), float(page_h)
+    except (TypeError, ValueError):
+        return False
+    if pw <= 0 or ph <= 0:
+        return False
+    return (box[2] - box[0]) >= pw * 0.6 and (box[3] - box[1]) >= ph * 0.6
+
+
+def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray", drop_boxes=None):
     """识别若干框，返回 {ok, page, dpi, items:[...]}（坐标为 canonical 300dpi）。"""
     import fitz
 
@@ -139,7 +201,7 @@ def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray"):
         x1 = min(iw, int(round(box[2] * sc + padp)))
         y1 = min(ih, int(round(box[3] * sc + padp)))
         if x1 - x0 < 6 or y1 - y0 < 6:
-            items.append({"box": box, "text": "", "score": 0.0, "lines": [],
+            items.append({"box": box, "text": "", "paras": [], "score": 0.0, "lines": [],
                           "error": "框太小"})
             continue
         crop, k = _enhance(img[y0:y1, x0:x1])
@@ -165,9 +227,13 @@ def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray"):
                         round(box[0] + max(xs) / back, 1), round(box[1] + max(ys) / back, 1)],
             })
         lines = _sort_lines(lines)
-        text = "".join(l["text"] for l in lines)  # 段落文本本就不带行内断行
+        # 段落：框里可能跨好几段，必须按版式切开。text 保留"全文"口径给老调用方。
+        paras = _paras_of(lines, box, page_size=(iw / sc, ih / sc),
+                           drop_boxes=drop_boxes)
+        text = "".join(paras) if paras else "".join(l["text"] for l in lines)
         score = round(min([l["score"] for l in lines]), 4) if lines else 0.0
-        items.append({"box": box, "text": text, "score": score, "lines": lines})
+        items.append({"box": box, "text": text, "paras": paras, "score": score,
+                      "lines": lines})
 
     return {"ok": True, "page": page, "dpi": dpi,
             "elapsed": round(time.time() - t0, 2), "items": items}
@@ -198,7 +264,8 @@ def serve():
                 out = run(req.get("pdf") or "", int(req.get("page") or 0),
                           req.get("boxes") or [], dpi=int(req.get("dpi") or 420),
                           skew=float(req.get("skew") or 0.0), pad=float(req.get("pad") or 6.0),
-                          prep=req.get("prep") or "gray")
+                          prep=req.get("prep") or "gray",
+                          drop_boxes=req.get("drop_boxes") or None)
         except Exception as e:
             out = {"ok": False, "error": str(e)}
         print(json.dumps(out, ensure_ascii=False), file=_REAL_OUT, flush=True)

@@ -150,11 +150,33 @@ def add_heading(doc, text, level):
     return p
 
 
+def body_lines(text):
+    """正文文本按"段"拆开：里面的换行是用户在工作台按的回车。
+
+    两件事必须一起做：
+      1) 每行单独成段——不然 Word 里只是段内换行（w:br），回车后的那行会顶格，
+         看着就是"回车后不会自动缩进两字"；
+      2) 去掉行首空白——工作台给新行垫了两个全角空格做视觉缩进，原样写进 run
+         会在样式缩进之上再顶两格，变成四字。
+    """
+    out = []
+    for line in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.strip(" \t\u3000\u00a0")
+        if line:
+            out.append(line)
+    return out
+
+
 def add_body(doc, text):
-    """正文：四号宋体、两端对齐、首行缩进 2 字符、段前段后 0。"""
-    p = doc.add_paragraph()
-    fmt_para(p, WD_ALIGN_PARAGRAPH.JUSTIFY, indent_chars=2)
-    set_run_font(p.add_run(text), BODY_PT, False)
+    """正文：四号宋体、两端对齐、首行缩进 2 字符、段前段后 0。
+
+    一段文本里若有换行，按多段写，每段都吃同一套首行缩进（见 body_lines）。
+    """
+    p = None
+    for line in body_lines(text) or [""]:
+        p = doc.add_paragraph()
+        fmt_para(p, WD_ALIGN_PARAGRAPH.JUSTIFY, indent_chars=2)
+        set_run_font(p.add_run(line), BODY_PT, False)
     return p
 
 

@@ -513,7 +513,7 @@
       <div class="ed-bar">
         <b>原文档</b>
         <span class="pg"><span id="pgNow">1</span> / <span id="pgAll">1</span></span>
-        <label class="chk"><input type="checkbox" id="ovChk"> 识别框</label>
+        <label class="chk"><input type="checkbox" id="ovChk" autocomplete="off"> 识别框</label>
         <div class="grow"></div>
         <select id="zoomSel" title="缩放">
           <option value="fit" selected>适应宽度</option>
@@ -795,8 +795,7 @@ async function openJob(id) {
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
   S.blocks = null; S.byI = {}; S.dirty = 0; S.page = 1; S.ovOn = false; S.loaded = false;
   S.ovSel = new Set(); S.ovData = {}; S.ovMiss = []; S.lastField = null;
-  $("#ovChk").checked = false;
-  $("#ovBar").hidden = true;
+  setOvOn(false);          // 进任务一律从"识别框关"开始，要框选再勾
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.ovUndo = null;
@@ -1405,6 +1404,60 @@ function appendToPageEnd(page, text) {
   return last;
 }
 
+/* 一个框识别出的段落：服务端已按版式切好（paras）；老服务只回整串 text 时退化成一段。
+   没有这一步，框住三段的地方会被当成一整段写进右栏——用户看到的就是"不换行、不分段"。 */
+function ovParas(it) {
+  const ps = ((it && it.paras) || []).map((s) => String(s || "").trim()).filter(Boolean);
+  if (ps.length) return ps;
+  const t = ((it && it.text) || "").trim();
+  return t ? [t] : [];
+}
+
+/* 一个框里识别出多段：逐段落位。首段替换定位到的段落（保留段内其它文字），
+   后面各段按右栏顺序往后找能对上的下一段整段换掉；对不上就按顺序补到本页末尾。
+   宁可多问一句，也不能把几段字硬压进一个输入框。 */
+function fillParasFrom(page, ta, needle, paras) {
+  const fields = pageFields(page);
+  let at = ta ? fields.indexOf(ta) : -1;
+  let hit = 0, app = 0, first = null;
+  paras.forEach((txt, k) => {
+    if (k === 0 && ta && at >= 0) {
+      let out = spliceByNeedle(ta.value, needle, txt);
+      if (out == null) {
+        const src = S.byI[+ta.dataset.i];
+        const own = normChars(src && (src.orig != null ? src.orig : src.text));
+        if (own && own === normChars(needle || txt)) out = txt;
+      }
+      if (out != null) {
+        ta.value = out;
+        autoGrow(ta);
+        hit++;
+        first = first || ta;
+        return;
+      }
+      at = fields.length;   // 首段都对不上，后面的也接不上，统一走"补到页末"
+    }
+    for (let j = at + 1; j < fields.length; j++) {
+      const el = fields[j];
+      const src = S.byI[+el.dataset.i];
+      const own = normChars(src && (src.orig != null ? src.orig : src.text));
+      const empty = !el.value.trim();
+      if (empty || (own && simRatio(normChars(txt), own) >= 0.5)) {
+        el.value = txt;
+        autoGrow(el);
+        hit++;
+        first = first || el;
+        at = j;
+        return;
+      }
+    }
+    const last = appendToPageEnd(page, txt);
+    if (last) { app++; first = first || last; }
+    at = fields.length;
+  });
+  return { hit, app, first };
+}
+
 /* 结果面板：把"没能自动写进右栏"的几条摆出来，逐条给原因和一个去处（写到光标所在段）。
    以前只弹一句 2.8 秒就消失的 toast，定位失败时用户看到的就是"点了没反应"。 */
 function showOvRes(list, note) {
@@ -1496,33 +1549,60 @@ async function ovReocr() {
     const secs = r.elapsed != null ? "，" + r.elapsed + "s" : "";
 
     if (S.ovMode === "wipe") {
-      const texts = seq.map((i) => (items[i].text || "").trim()).filter(Boolean);
+      // 一个框可能含好几段：展平成段序列再填，否则整页框一圈只剩第一段有字
+      const texts = [];
+      seq.forEach((i) => ovParas(items[i]).forEach((p) => {
+        const n = normChars(p);
+        if (!n) return;
+        // 相邻框有重叠时同一段会识别两遍；只挡"紧挨着重复"，不全局去重——
+        // 这一页真有两段一模一样的话（"（略）"），全局去重会把它悄悄删掉。
+        if (texts.length && normChars(texts[texts.length - 1]) === n) return;
+        texts.push(p);
+      }));
       if (!texts.length) { toast("框里没识别出字，右栏没动" + secs, true); return; }
       const w = wipePageAndFill(page, texts);
       if (!w.fields) { toast("右栏这一页没有可填的段落", true); return; }
       let msg = "已清空第 " + page + " 页并填入 " + Math.min(w.fields, w.texts) + " 段";
-      if (w.texts > w.fields) msg += "（另 " + (w.texts - w.fields) + " 块并到末段）";
+      if (w.texts > w.fields) msg += "（另 " + (w.texts - w.fields) + " 段并到末段）";
       toast(msg + "（可撤销），记得保存修订" + secs);
       return;
     }
 
-    let hit = 0, appended = 0, droppedAppended = 0;
+    let hit = 0, appended = 0, droppedAppended = 0, multi = 0;
     const missed = [], touched = [];
     seq.forEach((idx) => {
       const key = keys[idx];
       const line = ovLineOf(key);
-      const txt = (items[idx].text || "").trim();
-      if (!txt) {
-        missed.push({ key, text: "（框里没识别出字）", why: "框里没字：圈得太小或圈到空白区" });
+      const paras = ovParas(items[idx]);
+      if (!paras.length) {
+        // 服务端给的原因（"框太小"、越界）比一句笼统的"没识别出字"有用得多
+        const why = (items[idx] && items[idx].error) || "框里没字：圈得太小或圈到空白区";
+        missed.push({ key, text: "（框里没识别出字）", why });
         return;
       }
-      const target = findBlockForText(page, line ? line.text : "", txt);
+      const needle = line ? line.text : "";
+      if (paras.length > 1) {
+        // 框跨了多段：必须逐段放，压成一段就是"不自动排版"
+        multi++;
+        const target0 = findBlockForText(page, needle, paras[0]);
+        const taM = target0 && document.querySelector('#paper textarea.edp[data-i="' + target0.i + '"]');
+        const r = fillParasFrom(page, taM, needle, paras);
+        hit += r.hit;
+        appended += r.app;
+        if (r.first && r.first.dataset.i != null) touched.push(+r.first.dataset.i);
+        if (!r.hit && !r.app) {
+          missed.push({ key, text: paras.join("\n"), why: "这段右栏里没有对应文字，也没有可放的位置" });
+        }
+        return;
+      }
+      const txt = paras[0];
+      const target = findBlockForText(page, needle, txt);
       const ta = target && document.querySelector('#paper textarea.edp[data-i="' + target.i + '"]');
-      let out = ta ? spliceByNeedle(ta.value, line ? line.text : "", txt) : null;
+      let out = ta ? spliceByNeedle(ta.value, needle, txt) : null;
       if (out == null && ta) {
         // 单行段落（标题、独立成行的条款）：整段就是这一行，直接换掉更符合直觉
         const own = normChars(target.orig != null ? target.orig : target.text);
-        if (own && own === normChars(line ? line.text : txt)) out = txt;
+        if (own && own === normChars(needle || txt)) out = txt;
       }
       if (out == null) {
         // 定位不上不等于丢掉：这段字右栏里确实没有，就补到本页末尾（重复的不补）
@@ -1555,6 +1635,7 @@ async function ovReocr() {
         msg += (msg ? "，" : "") + appended + " 处补到本页末尾";
         if (droppedAppended) msg += "（其中 " + droppedAppended + " 处原本被判成页眉/页脚，请确认要不要留）";
       }
+      if (multi) msg += "（" + multi + " 个框含多段，已按段落分开写）";
       toast(msg + "，记得保存修订" + secs);
     } else {
       toast(missed.length ? "没写进右栏，原因和结果都在左下面板" + secs : "框里没识别出字" + secs, true);
@@ -1592,6 +1673,30 @@ async function loadEditable() {
   }
 }
 
+/* 回车 = 另起一段，顺手把首行缩进垫上。
+
+textarea 上那条 text-indent:2em 只管整段最前面一行，回车换出来的新行会顶格，
+所以这里直接补两个全角空格；导出时 add_body 会按行拆成真段落、去掉行首空白，
+缩进由样式给（不然会变成四字）。标题不缩进，表格格不走这里。 */
+function edpEnterIndent(e) {
+  if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.currentTarget;
+  const blk = t.closest ? t.closest(".blk") : null;
+  if (!blk || !blk.classList.contains("p")) return;
+  e.preventDefault();
+  const ins = "\n\u3000\u3000";
+  // execCommand 让这次插入进撤销栈，Ctrl+Z 还能撤
+  let ok = false;
+  try { ok = document.execCommand("insertText", false, ins); } catch (_) { ok = false; }
+  if (!ok) {
+    const s = t.selectionStart, en = t.selectionEnd;
+    t.value = t.value.slice(0, s) + ins + t.value.slice(en);
+    t.selectionStart = t.selectionEnd = s + ins.length;
+  }
+  autoGrow(t);
+  markDirtySoon();
+}
+
 function paintPaper() {
   const paper = $("#paper");
   if (!S.blocks || !S.blocks.length) {
@@ -1621,6 +1726,7 @@ function paintPaper() {
   $$("#paper textarea.edp").forEach((t) => {
     autoGrow(t);
     t.addEventListener("input", () => { autoGrow(t); markDirtySoon(); });
+    t.addEventListener("keydown", edpEnterIndent);
   });
   $$("#paper textarea.edc").forEach((t) => {
     autoGrow(t);
@@ -1984,18 +2090,28 @@ $("#edMore").onclick = (e) => {
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".popwrap")) $("#edPop").classList.remove("on");
 });
-$("#ovChk").onchange = (e) => {
-  S.ovOn = e.target.checked;
+/* 识别框开/关只有这一个入口：进任务、勾选、清空都走它，
+   免得复选框、工具条、叠加层、结果面板四处的状态各说各话。 */
+function setOvOn(on) {
+  S.ovOn = !!on;
+  const chk = $("#ovChk");
+  if (chk && chk.checked !== S.ovOn) chk.checked = S.ovOn;
   const bar = $("#ovBar");
   if (bar) bar.hidden = !S.ovOn;
-  if (S.ovOn) drawOverlay(S.page);
-  else {
+  if (S.ovOn) {
+    drawOverlay(S.page);
+  } else {
     $$(".ovl").forEach((s) => { s.innerHTML = ""; s.classList.remove("act"); });
     const res = $("#ovRes");
     if (res) res.hidden = true;
     S.ovMiss = [];
+    S.ovSel.clear();
   }
   updateOvBar();
+}
+
+$("#ovChk").onchange = (e) => {
+  setOvOn(e.target.checked);
 };
 
 /* 框选重识别的入口 */

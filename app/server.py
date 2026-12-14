@@ -1045,6 +1045,33 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return 0.0
 
+    def _drop_boxes_of(self, job, page) -> list:
+        """底稿里被判成页眉/页脚的行框（canonical）。
+
+        整页框重识别时用这批框剔行：底稿已经判过一遍，重来不该判出第二套结论
+        （实测页眉"需要考虑两个方面"会被并进第一段）。用户只框页眉那一小块时
+        不会用到它——那是特意圈进来的，得留着。
+        """
+        base = getattr(job, "_base_cache", None)
+        if base is None:
+            try:
+                with open(job.base, encoding="utf-8") as f:
+                    base = json.load(f)
+            except Exception:
+                return []
+            job._base_cache = base
+        out = []
+        for ln in (base.get("lines") or []):
+            if not ln.get("dropped") or not ln.get("box"):
+                continue
+            try:
+                if int(ln.get("page") or 0) != int(page):
+                    continue
+                out.append([float(v) for v in ln["box"]])
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def _preview(self, jid, page):
         job = JOBS.get(jid)
         if not job:
@@ -1157,7 +1184,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err("没有有效的识别框", 400)
         req = {"pdf": job.pdf_path, "page": page,
                "dpi": int(body.get("dpi") or 420),
-               "skew": self._skew_of(job, page), "boxes": clean}
+               "skew": self._skew_of(job, page), "boxes": clean,
+               "drop_boxes": self._drop_boxes_of(job, page)}
         try:
             r = _ocr_call(req)
         except Exception as e:

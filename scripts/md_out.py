@@ -55,12 +55,17 @@ def write_markdown(blocks: List, out_path: str) -> None:
     parts: List[str] = []
     for b in blocks:
         if b.kind == "para" and (b.text or "").strip():
-            text = b.text.strip()
+            # 段落里的换行 = 工作台按的回车，按多段输出；行首缩进空白去掉
+            # （Markdown 没有首行缩进语义，留着只会在各渲染器里长两格）。
+            lines = [x.strip(" \t\u3000\u00a0") for x in b.text.splitlines()]
+            lines = [x for x in lines if x]
+            if not lines:
+                continue
             if b.level:
                 lv = max(1, min(4, int(b.level)))
-                parts.append("#" * lv + " " + text)
+                parts.append("#" * lv + " " + lines[0])
             else:
-                parts.append(text)
+                parts.extend(lines)
         elif b.kind == "table" and b.rows:
             t = _table(b.rows)
             if t:
