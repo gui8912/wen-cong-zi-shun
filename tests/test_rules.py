@@ -934,5 +934,98 @@ class TestClearJobs(unittest.TestCase):
         self.assertEqual((r["deleted"], r["kept"], r["failed"]), (0, [], []))
 
 
+class TestIssueNavigation(unittest.TestCase):
+    """自检的疑点要能点着走。
+
+    自检报告一直在点「第 3 页有 2 处低置信」，可界面上只有一句悬停文字：
+    发现了问题，却不告诉人去哪儿看。这一版把行级疑点摊成清单，连页码、
+    置信度、原行原文一起给前端，点一条直接送到那一段并选中——
+    发现的成果要能变成手上的动作，否则等于白查。
+    """
+
+    def _handler(self):
+        import server
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        return server, FakeH()
+
+    def _job(self, lines, notes=None):
+        import json
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "base.json"), "w", encoding="utf-8") as f:
+            json.dump({"lines": lines}, f, ensure_ascii=False)
+        if notes is not None:
+            with open(os.path.join(d, "audit_summary.json"), "w", encoding="utf-8") as f:
+                json.dump({"issues": notes}, f, ensure_ascii=False)
+        return type("J", (), {"base": os.path.join(d, "base.json"), "dir": d})()
+
+    def test_low_confidence_and_dropped_are_listed(self):
+        server, h = self._handler()
+        job = self._job([
+            {"page": 2, "text": "正文行", "score": 0.55, "box": [10, 200, 300, 230]},
+            {"page": 1, "text": "页眉行", "score": 0.99, "box": [10, 10, 300, 40], "dropped": True},
+            {"page": 2, "text": "好行", "score": 0.99, "box": [10, 100, 300, 130]},
+            {"page": 2, "text": "   ", "score": 0.01, "box": [0, 0, 1, 1]},
+        ])
+        out = server.Handler._issues(h, job)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["counts"], {"total": 2, "low": 1, "dropped": 1})
+        # 按页、按行位置排：核对时顺着往下走，不用来回跳
+        got = [(i["kind"], i["page"], i["text"]) for i in out["items"]]
+        self.assertEqual(got, [("dropped", 1, "页眉行"), ("low", 2, "正文行")])
+        self.assertEqual(out["items"][1]["score"], 0.55)
+        self.assertTrue(out["items"][1]["why"])
+        # 空行不该占位
+        self.assertNotIn("", [i["text"] for i in out["items"]])
+
+    def test_threshold_matches_audit(self):
+        """清单的阈值必须和自检报告同口径，不然两处说的数不一样。"""
+        server, h = self._handler()
+        job = self._job([{"page": 1, "text": "临界行", "score": 0.90, "box": [0, 0, 1, 1]}])
+        self.assertEqual(server.Handler._issues(h, job)["counts"]["total"], 0)
+        job2 = self._job([{"page": 1, "text": "临界行", "score": 0.899, "box": [0, 0, 1, 1]}])
+        self.assertEqual(server.Handler._issues(h, job2)["counts"]["total"], 1)
+
+    def test_missing_base_is_refused(self):
+        server, h = self._handler()
+        job = type("J", (), {"base": os.path.join(ROOT, "no_such_base.json"),
+                             "dir": tempfile.gettempdir()})()
+        out = server.Handler._issues(h, job)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], 409)
+
+    def test_audit_notes_come_along(self):
+        server, h = self._handler()
+        job = self._job([], notes=[{"title": "编号疑似重复", "detail": "2 处"}])
+        out = server.Handler._issues(h, job)
+        self.assertEqual(out["counts"]["total"], 0)
+        self.assertEqual(out["notes"][0]["title"], "编号疑似重复")
+
+    def test_frontend_wiring(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        # 胶囊必须是按钮（可点），不是只能悬停的 span
+        self.assertIn('<button class="ed-chip" id="edIssue"', html)
+        self.assertIn("/issues", html)
+        self.assertIn("function renderIssuePop", html)
+        self.assertIn("function gotoIssue", html)
+        self.assertIn("function loadIssues", html)
+        # 到了就选中那几字，而不是只把页面滚过去
+        self.assertIn("hit.setSelectionRange", html)
+        # 换任务要清掉上一个任务的清单
+        self.assertIn("S.issues = null;", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

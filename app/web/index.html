@@ -143,6 +143,32 @@
     flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;cursor:default;
     color:#f0d089;background:#221c10;border:1px solid #3d3218;
   }
+  /* 疑点胶囊可点：自检说了"第 3 页有问题"，点开就该能直接送到那一段 */
+  button.ed-chip{cursor:pointer;font-family:inherit;line-height:1.6}
+  button.ed-chip:hover{background:#2c2314;border-color:#5a4820}
+  button.ed-chip[hidden]{display:none}
+  .issue-pop{width:440px;max-width:calc(100vw - 24px);max-height:min(58vh,520px);overflow:auto;padding:0}
+  .issue-pop .ih{
+    position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;
+    padding:8px 10px;font-size:11px;color:var(--dim2);background:#1a2029;
+    border-bottom:1px solid #2c3644;letter-spacing:.3px;
+  }
+  .issue-pop .ih .grow{flex:1}
+  .issue-pop .ii{
+    display:block;width:100%;text-align:left;background:none;border:0;border-radius:7px;
+    padding:7px 9px;font-size:12.5px;color:#d6dfec;cursor:pointer;line-height:1.55;
+  }
+  .issue-pop .ii:hover{background:#232c39}
+  .issue-pop .ii .hd{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--dim2);margin-bottom:2px}
+  .issue-pop .ii .hd b{color:#f0d089;font-weight:600}
+  .issue-pop .ii .tx{
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+    word-break:break-all;
+  }
+  .issue-pop .ii.dropped .hd b{color:#9dc0ff}
+  .issue-pop .nt{padding:7px 10px;font-size:11.5px;color:var(--dim);line-height:1.6}
+  .issue-pop .nt b{color:#d6dfec;font-weight:600}
+  .issue-pop .empty{padding:14px 12px;font-size:12.5px;color:var(--dim2)}
   .ed-st{
     flex:none;font-size:11.5px;padding:3px 9px;border-radius:999px;
     color:#7ee0c0;background:#12241f;border:1px solid #1f4a3f;
@@ -489,7 +515,10 @@
       <div class="ed-meta" id="edMeta"></div>
     </div>
     <div class="grow"></div>
-    <span class="ed-chip" id="edIssue" hidden></span>
+    <div class="popwrap" id="issueWrap">
+      <button class="ed-chip" id="edIssue" hidden>—</button>
+      <div class="pop issue-pop" id="issuePop"></div>
+    </div>
     <span class="ed-st" id="edStatus">—</span>
     <span class="ed-dirty" id="edDirty"></span>
     <div class="ed-tools">
@@ -592,6 +621,7 @@ const S = {
   ovOn: false, zoom: "fit", syncLock: 0, loaded: false, paper: null,
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
   ovMode: "replace", ovUndo: null,
+  issues: null,
 };
 
 function toast(msg, bad) {
@@ -799,6 +829,8 @@ async function openJob(id) {
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.ovUndo = null;
+  S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
+  closeIssuePop();
   const ub = $("#ovUndo");
   if (ub) ub.hidden = true;
   $("#ovResTxt").value = "";
@@ -847,7 +879,6 @@ function firstPageAR() {
 
 function renderEditor() {
   const j = S.cur, a = (j.summary && j.summary.audit) || null;
-  const v = (j.summary && j.summary.verify) || null;
   $("#edName").textContent = j.filename;
   $("#edName").title = j.filename;
   const bits = [j.pages + " 页"];
@@ -867,15 +898,7 @@ function renderEditor() {
   st.className = "ed-st " + j.status;
 
   const issues = (a && a.issues) || [];
-  const chip = $("#edIssue");
-  if (issues.length) {
-    chip.hidden = false;
-    chip.textContent = issues.length + " 类疑点待核";
-    chip.title = issues.map((x) => x.title + "：" + x.detail).join("\n") +
-      (v ? "\n逐行复核存疑 " + v.doubts + " 处" : "");
-  } else {
-    chip.hidden = true;
-  }
+  renderIssueChip(issues.length);
 
   $("#edReset").hidden = !j.has_edits;
   $("#edReset").textContent = "撤销修订" + (j.edits_count ? "（" + j.edits_count + "）" : "");
@@ -884,6 +907,111 @@ function renderEditor() {
   renderPages();
   $("#leftScroll").scrollTop = keepTop;
   renderProgress();
+}
+
+/* 疑点清单：自检早就点出了「第 3 页有 2 处低置信」，可界面上只有一句悬停文字，
+   看到的人还得自己翻到那页逐行找。清单把每条疑点连页码、置信度、原行原文一起摆出来，
+   点一条就直接送到那一段并选中——发现的成果要能变成手上的动作，否则等于白查。 */
+function renderIssueChip(auditKinds) {
+  const chip = $("#edIssue");
+  const iss = S.issues;
+  const n = (iss && iss.counts && iss.counts.total) || 0;
+  if (!n) {
+    chip.hidden = true;
+    closeIssuePop();
+    return;
+  }
+  const c = iss.counts;
+  const v = (S.cur && S.cur.summary && S.cur.summary.verify) || null;
+  chip.hidden = false;
+  chip.textContent = n + " 处待核";
+  chip.title = "低置信 " + c.low + " 行 · 被剔 " + c.dropped + " 行"
+    + (v ? " · 逐行复核存疑 " + v.doubts + " 处" : "")
+    + (auditKinds ? " · 另有 " + auditKinds + " 类整篇提醒" : "")
+    + "\n点开逐条核对";
+}
+
+async function loadIssues() {
+  const j = S.cur;
+  S.issues = null;
+  if (j && j.id && j.status !== "running" && j.status !== "queued") {
+    try { S.issues = await api("/api/jobs/" + j.id + "/issues"); }
+    catch (e) { S.issues = null; }   // 旧任务没底稿时退回「没疑点」，不为止住改字弹错
+  }
+  renderIssueChip();
+}
+
+function closeIssuePop() { const p = $("#issuePop"); if (p) p.classList.remove("on"); }
+
+function toggleIssuePop() {
+  const pop = $("#issuePop");
+  if (!pop) return;
+  if (pop.classList.contains("on")) { closeIssuePop(); return; }
+  renderIssuePop();
+  pop.classList.add("on");
+}
+
+function renderIssuePop() {
+  const pop = $("#issuePop");
+  const iss = S.issues;
+  if (!iss) { pop.innerHTML = '<div class="empty">还没读到疑点清单。</div>'; return; }
+  const c = iss.counts || { low: 0, dropped: 0 };
+  const items = iss.items || [];
+  const notes = iss.notes || [];
+  let h = '<div class="ih"><b style="color:#f0d089">疑点清单</b>'
+    + "<span>低置信 " + c.low + "</span><span>被剔 " + c.dropped + "</span>"
+    + '<span class="grow"></span><span>点一条跳过去</span></div>';
+  items.forEach((it, n) => {
+    h += '<button class="ii' + (it.kind === "dropped" ? " dropped" : "") + '" data-n="' + n + '">'
+      + '<div class="hd"><b>' + (it.kind === "dropped" ? "已剔除" : "低置信") + "</b>"
+      + "<span>第 " + it.page + " 页</span>"
+      + (it.kind === "low" ? "<span>" + Number(it.score).toFixed(2) + "</span>" : "")
+      + '</div><div class="tx">' + esc(it.text) + "</div></button>";
+  });
+  if (notes.length) {
+    h += '<div class="sep"></div><div class="lab">整篇层面的提醒</div>';
+    notes.forEach((x) => {
+      h += '<div class="nt"><b>' + esc(x.title) + "</b>：" + esc(x.detail) + "</div>";
+    });
+  }
+  if (!items.length && !notes.length) h += '<div class="empty">没有需要单独核对的疑点。</div>';
+  pop.innerHTML = h;
+  $$("#issuePop .ii").forEach((b) => {
+    b.onclick = () => gotoIssue(items[+b.dataset.n]);
+  });
+}
+
+/* 送到那一段：先翻左栏到那一页（好对照原图），再在右栏找含这段原文的段，
+   滚过去、闪一下、把这段字选中——核对时眼睛和手都落在同一处，不用再自己找。 */
+function gotoIssue(it) {
+  if (!it) return;
+  closeIssuePop();
+  const page = it.page || 1;
+  if (S.page !== page) { S.page = page; renderPages(); }
+  const needle = normChars(it.text);
+  let hit = null;
+  if (needle) {
+    $$("#paper textarea.edp").forEach((t) => {
+      if (!hit && normChars(t.value).indexOf(needle) >= 0) hit = t;
+    });
+  }
+  if (hit) {
+    const blk = hit.closest(".blk");
+    const i = blk ? +blk.dataset.i : -1;
+    if (i >= 0) { scrollToBlock(i); flashBlock(i); }
+    hit.focus();
+    const m = normMap(hit.value), p = m.s.indexOf(needle);
+    if (p >= 0) {
+      try { hit.setSelectionRange(m.pos[p], m.pos[p + needle.length - 1] + 1); } catch (_) {}
+    }
+    // 落点要说话：否则上一条提示还挂着，会让人以为点错了
+    toast("已定位并选中：第 " + page + " 页「" + it.text.slice(0, 14) + "」");
+    return;
+  }
+  // 右栏没有这段：被剔掉的行本来就不在正文里，别装作找到了
+  toast(it.kind === "dropped"
+    ? "这行按页眉/页脚剔掉了，正文里本来就没有；已翻到第 " + page + " 页，对照左栏看要不要留"
+    : "右栏没有这段原文（可能已被改写或并进别的段）；已翻到第 " + page + " 页", true);
 }
 
 function renderPop() {
@@ -1671,6 +1799,7 @@ async function loadEditable() {
     $("#edSave").disabled = true;
     $("#rStat").textContent = "";
   }
+  loadIssues();      // 底稿一到就把疑点清单备好，胶囊上的数字才作数
 }
 
 /* 回车 = 另起一段，顺手把首行缩进垫上。
@@ -2078,6 +2207,10 @@ $("#edBack").onclick = closeEditor;
 $("#edSolo").onclick = () => toggleSolo();
 $("#edSave").onclick = saveEdits;
 $("#edReset").onclick = resetEdits;
+$("#edIssue").onclick = (e) => {
+  e.stopPropagation();
+  toggleIssuePop();
+};
 $("#edMore").onclick = (e) => {
   e.stopPropagation();
   const pop = $("#edPop");
@@ -2088,7 +2221,7 @@ $("#edMore").onclick = (e) => {
   }
 };
 document.addEventListener("click", (e) => {
-  if (!e.target.closest(".popwrap")) $("#edPop").classList.remove("on");
+  if (!e.target.closest(".popwrap")) { $("#edPop").classList.remove("on"); closeIssuePop(); }
 });
 /* 识别框开/关只有这一个入口：进任务、勾选、清空都走它，
    免得复选框、工具条、叠加层、结果面板四处的状态各说各话。 */

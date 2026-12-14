@@ -789,6 +789,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/editable$", path)
             if m:
                 return self._editable(JOBS.get(m.group(1)))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/issues$", path)
+            if m:
+                return self._issues(JOBS.get(m.group(1)))
             return self._err("未找到", 404)
         except BrokenPipeError:
             return
@@ -1193,6 +1196,60 @@ class Handler(BaseHTTPRequestHandler):
         if not r.get("ok"):
             return self._err(r.get("error") or "重识别失败", 400)
         return self._json(r)
+
+    def _issues(self, job):
+        """把底稿里「该人看一眼」的行摊成可定位的清单。
+
+        自检报告一直在点「第 3 页有 2 处低置信」，可界面上只有一句悬停文字，
+        看到的人还得自己翻到那页逐行找——发现了问题却不告诉人去哪儿看，等于白查。
+        这里回到同一份 base.json，把行级疑点逐条摊开，连页码、置信度和原行原文
+        一起给出去，前端据此把人直接送到那一段。只读，不写盘，不碰成稿。
+        """
+        if not job:
+            return self._err("任务不存在", 404)
+        if not os.path.isfile(job.base):
+            return self._err("这个任务还没有底稿，等转换完成再看", 409)
+        try:
+            with open(job.base, encoding="utf-8") as f:
+                base = json.load(f)
+        except Exception as e:
+            return self._err(f"底稿读取失败: {e}", 500)
+
+        thr = 0.90          # 与 audit.py 的 --min-score 默认值同口径
+        items, low, dropped = [], 0, 0
+        for ln in base.get("lines") or []:
+            txt = (ln.get("text") or "").strip()
+            if not txt:
+                continue
+            page = int(ln.get("page") or 0)
+            score = round(float(ln.get("score") or 0.0), 4)
+            box = ln.get("box")
+            if ln.get("dropped"):
+                dropped += 1
+                items.append({"kind": "dropped", "page": page, "text": txt,
+                              "score": score, "box": box,
+                              "why": "被判成页眉/页脚/装饰层，没进正文"})
+            elif score < thr:
+                low += 1
+                items.append({"kind": "low", "page": page, "text": txt,
+                              "score": score, "box": box,
+                              "why": f"置信度 {score:.2f}，低于 {thr:.2f}"})
+        # 先页后行位置：核对时顺着往下走，不用来回跳
+        items.sort(key=lambda x: (x["page"], float((x.get("box") or [0, 0, 0, 1])[1] or 0)))
+
+        # 段落级结论没有单点位置（编号重复、孤立短段），单独摆出来供通看
+        notes = []
+        ap = os.path.join(job.dir, "audit_summary.json")
+        if os.path.isfile(ap):
+            try:
+                with open(ap, encoding="utf-8") as f:
+                    notes = [{"title": x.get("title"), "detail": x.get("detail")}
+                             for x in (json.load(f).get("issues") or [])]
+            except Exception:
+                notes = []
+        return self._json({"ok": True, "threshold": thr,
+                           "counts": {"total": len(items), "low": low, "dropped": dropped},
+                           "items": items, "notes": notes})
 
     def _editable(self, job):
         """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。
