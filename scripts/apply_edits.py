@@ -33,13 +33,48 @@ def load_blocks(path):
 
 def load_edits(path):
     if not path or not os.path.isfile(path):
-        return {"paras": {}, "cells": {}}
+        return {"paras": {}, "cells": {}, "tables": {}}
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f) or {}
     except Exception:
-        return {"paras": {}, "cells": {}}
-    return {"paras": dict(d.get("paras") or {}), "cells": dict(d.get("cells") or {})}
+        return {"paras": {}, "cells": {}, "tables": {}}
+    return {"paras": dict(d.get("paras") or {}), "cells": dict(d.get("cells") or {}),
+            "tables": dict(d.get("tables") or {})}
+
+
+def _grid_shape(rows):
+    return len(rows), max([len(r) for r in rows] or [0])
+
+
+def _apply_grid(b, grid, where):
+    """整表重排：增删过行列的表以网格为准，返回变更清单。
+
+    行数/列数变了就只记"结构"这一条——插一行会让后面每行都下移，
+    逐格比下去等于把整张表都算成"改了字"，修订记录当场失效。
+    """
+    old = [list(r) for r in (b.get("rows") or [])]
+    new = [list(r) for r in grid]
+    out = []
+    orow, ocol = _grid_shape(old)
+    nrow, ncol = _grid_shape(new)
+    if (orow, ocol) != (nrow, ncol):
+        bits = []
+        if nrow != orow:
+            bits.append(("加 %d" % (nrow - orow)) if nrow > orow else ("减 %d" % (orow - nrow)))
+            bits[-1] += " 行"
+        if ncol != ocol:
+            bits.append(("加 %d" % (ncol - ocol)) if ncol > ocol else ("减 %d" % (ocol - ncol)))
+            bits[-1] += " 列"
+        out.append((where, f"{orow} 行 × {ocol} 列",
+                    f"{nrow} 行 × {ncol} 列（{'，'.join(bits)}）"))
+    else:
+        for r in range(min(len(old), len(new))):
+            for c in range(min(len(old[r]), len(new[r]))):
+                if (old[r][c] or "") != (new[r][c] or ""):
+                    out.append((f"{where} R{r + 1}C{c + 1}", old[r][c], new[r][c]))
+    b["rows"] = new
+    return out
 
 
 def apply_edits(blocks, edits):
@@ -47,6 +82,7 @@ def apply_edits(blocks, edits):
     changes = []
     paras = edits.get("paras") or {}
     cells = edits.get("cells") or {}
+    tables = edits.get("tables") or {}
     for bi, b in enumerate(blocks):
         key = str(bi)
         if b.get("kind") in ("para", "heading") and key in paras:
@@ -56,6 +92,11 @@ def apply_edits(blocks, edits):
                 changes.append((f"第 {bi + 1} 块（第 {b.get('page', 1)} 页）", old, new))
                 b["text"] = new
         if b.get("kind") == "table":
+            grid = tables.get(key)
+            if grid:
+                changes += _apply_grid(b, grid,
+                                       f"第 {bi + 1} 块表格（第 {b.get('page', 1)} 页）")
+                continue        # 整表已按网格重排，别再拿旧下标改一遍
             rows = b.get("rows") or []
             for r, row in enumerate(rows):
                 for c in range(len(row)):

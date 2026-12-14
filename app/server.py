@@ -277,13 +277,45 @@ def _fmt_size(n: int) -> str:
 # 任务
 # --------------------------------------------------------------------------- #
 def _edits_count(path: str) -> int:
-    """修订条数（段落改字 + 单元格改字）。读不出来就当 0，不能让列表卡住。"""
+    """修订条数（段落改字 + 单元格改字 + 整表重排）。读不出来就当 0，不能让列表卡住。"""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f) or {}
-        return len(d.get("paras") or {}) + len(d.get("cells") or {})
+        return (len(d.get("paras") or {}) + len(d.get("cells") or {})
+                + len(d.get("tables") or {}))
     except Exception:
         return 0
+
+
+# 表格重排的护栏：OCR 出来的表不会超过这个量级，超了基本是前端 bug，
+# 与其把成稿写成几百页，不如当场拒掉。
+MAX_TROWS, MAX_TCOLS = 400, 60
+
+
+def _clean_grid(g):
+    """把前端给的表整体校验成矩形网格。返回 None 表示这张表不能用。
+
+    增/删行会让行长度参差（原来 4 列，插一行空行只有 0 个格子），
+    docx 那边是按 max(len(row)) 开表的，参差会印出缺格子的表，
+    所以这里一律补空格补齐，宁可有空单元格也不能印歪。
+    """
+    if not isinstance(g, list) or not g:
+        return None
+    rows, width = [], 0
+    for row in g:
+        if not isinstance(row, list):
+            return None
+        cells = ["" if x is None else str(x) for x in row[:MAX_TCOLS]]
+        width = max(width, len(cells))
+        rows.append(cells)
+        if len(rows) >= MAX_TROWS:
+            break
+    if not rows or width == 0:
+        return None
+    for row in rows:
+        if len(row) < width:
+            row.extend([""] * (width - len(row)))
+    return rows
 
 
 class Job:
@@ -1277,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
                 blocks = json.load(f)
         except Exception as e:
             return self._err(f"读取块序列失败: {e}", 500)
-        edits = {"paras": {}, "cells": {}}
+        edits = {"paras": {}, "cells": {}, "tables": {}}
         try:
             with open(job.edits, encoding="utf-8") as f:
                 edits = json.load(f) or edits
@@ -1285,6 +1317,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         ep = edits.get("paras") or {}
         ec = edits.get("cells") or {}
+        et = edits.get("tables") or {}
         out = []
         for i, b in enumerate(blocks):
             if b.get("kind") in ("para", "heading"):
@@ -1296,13 +1329,18 @@ class Handler(BaseHTTPRequestHandler):
                             "edited": str(i) in ep})
             elif b.get("kind") == "table":
                 raw_rows = b.get("rows") or []
-                rows = []
-                for r, row in enumerate(raw_rows):
-                    rows.append([ec.get(f"{i}:{r}:{c}", cell) if isinstance(cell, str) else cell
-                                 for c, cell in enumerate(row)])
+                grid = _clean_grid(et.get(str(i)))
+                if grid:
+                    # 整表被增删过行列：以它为准，单元格改字已经揉在 grid 里了
+                    rows = [list(r) for r in grid]
+                else:
+                    rows = []
+                    for r, row in enumerate(raw_rows):
+                        rows.append([ec.get(f"{i}:{r}:{c}", cell) if isinstance(cell, str) else cell
+                                     for c, cell in enumerate(row)])
                 out.append({"i": i, "kind": "table", "rows": rows, "orig_rows": raw_rows,
                             "page": b.get("page") or 1, "text": "",
-                            "edited": any(k.startswith(f"{i}:") for k in ec)})
+                            "edited": bool(grid) or any(k.startswith(f"{i}:") for k in ec)})
         return self._json({"ok": True, "blocks": out, "edits": edits,
                            "count": _edits_count(job.edits),
                            "pages": job.pages,
@@ -1381,6 +1419,7 @@ class Handler(BaseHTTPRequestHandler):
         """把 edits 落到成稿。返回错误串（空串=成功）。"""
         paras = body.get("paras") or {}
         cells = body.get("cells") or {}
+        tables = body.get("tables") or {}
         # 只收"真的和原文不一样"的项，避免修订记录被空改动灌满
         try:
             with open(job.blocks, encoding="utf-8") as f:
@@ -1389,6 +1428,18 @@ class Handler(BaseHTTPRequestHandler):
             return f"读取块序列失败: {e}"
         clean_p = {str(k): str(v) for k, v in paras.items()
                    if str(k).isdigit() and int(k) < len(base)}
+        # 整表重排（增删行列）：键是块下标，值是整张表的网格
+        clean_t = {}
+        for k, v in tables.items():
+            k = str(k)
+            if not k.isdigit():
+                continue
+            bi = int(k)
+            if bi >= len(base) or base[bi].get("kind") != "table":
+                continue
+            grid = _clean_grid(v)
+            if grid:
+                clean_t[k] = grid
         clean_c = {}
         for k, v in cells.items():
             parts = str(k).split(":")
@@ -1397,10 +1448,12 @@ class Handler(BaseHTTPRequestHandler):
             bi, r, c = (int(x) for x in parts)
             if bi >= len(base) or base[bi].get("kind") != "table":
                 continue
+            if str(bi) in clean_t:
+                continue        # 这张表整表重排过了，改字已经揉进网格，别再按旧下标改一遍
             rows = base[bi].get("rows") or []
             if r < len(rows) and c < len(rows[r]):
                 clean_c[str(k)] = str(v)
-        if not clean_p and not clean_c:
+        if not clean_p and not clean_c and not clean_t:
             # 全清空 = 回退到 OCR 原稿
             return self._reset_edits(job) or ""
         # 首次修订前留 OCR 原稿：之后无论怎么改都能一键回到机器稿
@@ -1411,7 +1464,8 @@ class Handler(BaseHTTPRequestHandler):
                 return f"备份 OCR 原稿失败: {e}"
         tmp = job.edits + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"paras": clean_p, "cells": clean_c}, f, ensure_ascii=False, indent=1)
+            json.dump({"paras": clean_p, "cells": clean_c, "tables": clean_t},
+                      f, ensure_ascii=False, indent=1)
         os.replace(tmp, job.edits)
         cmd = [_py(), os.path.join(SCRIPTS, "apply_edits.py"),
                "--blocks", job.blocks, "--edits", job.edits,

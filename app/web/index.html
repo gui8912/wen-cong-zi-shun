@@ -357,6 +357,22 @@
     box-shadow:0 0 0 3px var(--pp-ring,rgba(79,140,255,.14))}
 
   .tblwrap{margin:10px 0;overflow-x:auto}
+  /* 表格的行列工具条：只在鼠标进到这张表、或格子里有光标时露出来 */
+  .tblbar{
+    display:flex;align-items:center;gap:6px;margin:0 0 4px;font-size:11.5px;color:var(--dim2,#8b98a8);
+    opacity:.62;transition:opacity .12s;
+  }
+  .tblwrap:hover .tblbar,.tblwrap:focus-within .tblbar{opacity:1}
+  .tblbar .pos{min-width:74px;font-variant-numeric:tabular-nums}
+  .tblbar button{
+    font:inherit;font-size:11.5px;line-height:1;padding:4px 7px;cursor:pointer;
+    color:var(--dim,#9aa7b6);background:#161d26;border:1px solid var(--line,#263041);border-radius:5px;
+  }
+  .tblbar button:hover{color:#dce6f2;border-color:#3d5470;background:#1c2632}
+  .tblbar button.del:hover{color:#ffbdb4;border-color:#6b3b34;background:#2a1a17}
+  .tblbar .sep{width:1px;height:14px;background:var(--line,#263041);margin:0 2px}
+  .paper td.on{background:var(--pp-sel,#eaf2ff)}
+  .paper td.on .edc{background:transparent}
   .paper table{border-collapse:collapse;width:100%;font:13px/1.6 "Microsoft YaHei",sans-serif}
   .paper td{border:1px solid var(--pp-line,#b9b9b9);padding:0;vertical-align:top;min-width:104px}
   .edc{
@@ -622,6 +638,7 @@ const S = {
   ovSel: new Set(), ovData: {}, ovGeo: {}, ovSeq: 0, ovMiss: [], lastField: null,
   ovMode: "replace", ovUndo: null,
   issues: null,
+  tblSel: null,
 };
 
 function toast(msg, bad) {
@@ -1785,6 +1802,7 @@ async function ovReocr() {
 async function loadEditable() {
   const paper = $("#paper");
   paper.innerHTML = '<div class="ph">载入识别结果…</div>';
+  S.tblSel = null;
   try {
     const r = await api("/api/jobs/" + S.cur.id + "/editable");
     S.blocks = r.blocks || [];
@@ -1836,13 +1854,8 @@ function paintPaper() {
   S.blocks.forEach((b) => {
     const pg = b.page || 1;
     if (b.kind === "table") {
-      const rows = b.rows || [];
       h += '<div class="blk' + (b.edited ? " me" : "") + '" data-i="' + b.i + '" data-page="' + pg + '">' +
-        '<div class="tblwrap"><table><tbody>' +
-        rows.map((r, ri) => "<tr>" + r.map((c, ci) =>
-          '<td><textarea class="edc" data-k="' + b.i + ":" + ri + ":" + ci +
-          '" spellcheck="false" rows="1">' + esc(c) + "</textarea></td>").join("") + "</tr>").join("") +
-        "</tbody></table></div></div>";
+        tblHtml(b, b.rows || []) + "</div>";
     } else {
       const lvl = b.kind === "h" ? Math.min(4, Math.max(1, b.level || 1)) : 0;
       const cls = b.kind === "h" ? "h" + lvl : "p";
@@ -1852,16 +1865,141 @@ function paintPaper() {
     }
   });
   paper.innerHTML = h;
-  $$("#paper textarea.edp").forEach((t) => {
+  bindEditable(paper);
+  $("#rStat").textContent = S.blocks.length + " 块";
+}
+
+/* 表格块：工具条 + 网格。增删行列都靠它上面的四个按钮，按"当前选中格"行事。 */
+function tblHtml(b, rows) {
+  const body = rows.map((r, ri) => "<tr>" + r.map((c, ci) =>
+    '<td data-r="' + ri + '" data-c="' + ci + '"><textarea class="edc" data-k="' + b.i + ":" + ri + ":" + ci +
+    '" spellcheck="false" rows="1">' + esc(c) + "</textarea></td>").join("") + "</tr>").join("");
+  return '<div class="tblwrap" data-i="' + b.i + '">' +
+    '<div class="tblbar">' +
+    '<span class="pos">' + tblDimText(rows) + "</span>" +
+    '<button data-op="row+" title="在选中格下方插一行">＋行</button>' +
+    '<button data-op="col+" title="在选中格右侧插一列">＋列</button>' +
+    '<span class="sep"></span>' +
+    '<button class="del" data-op="row-" title="删除选中格所在行">－行</button>' +
+    '<button class="del" data-op="col-" title="删除选中格所在列">－列</button>' +
+    "</div><table><tbody>" + body + "</tbody></table></div>";
+}
+
+function tblDimText(rows) {
+  const n = rows.length, w = rows.reduce((m, r) => Math.max(m, r.length), 0);
+  return n + " 行 × " + w + " 列";
+}
+
+/* 从界面读回整张表（以 DOM 为准，和收集修订用的是同一个来源） */
+function tblGrid(i) {
+  const blk = document.querySelector('#paper .blk[data-i="' + i + '"]');
+  if (!blk) return [];
+  return Array.from(blk.querySelectorAll("tr")).map((tr) =>
+    Array.from(tr.querySelectorAll("textarea.edc")).map((t) => t.value));
+}
+
+function tblShape(g) {
+  return [g.length, g.reduce((m, r) => Math.max(m, r.length), 0)];
+}
+
+/* 表和原稿一样吗：行数、最宽列数、逐格文字。参差的行按空串算，
+   否则 OCR 合并单元格留下的短行会被当成"改过了"，一直显示未保存。 */
+function tblSame(a, b) {
+  if (tblShape(a).join() !== tblShape(b).join()) return false;
+  const [nr, nc] = tblShape(a);
+  for (let r = 0; r < nr; r++) {
+    for (let c = 0; c < nc; c++) {
+      if (((a[r] || [])[c] || "") !== ((b[r] || [])[c] || "")) return false;
+    }
+  }
+  return true;
+}
+
+function tblDiffCount(a, b) {
+  if (tblShape(a).join() !== tblShape(b).join()) return 1;   // 结构变了只算一处
+  const [nr, nc] = tblShape(a);
+  let n = 0;
+  for (let r = 0; r < nr; r++) {
+    for (let c = 0; c < nc; c++) {
+      if (((a[r] || [])[c] || "") !== ((b[r] || [])[c] || "")) n++;
+    }
+  }
+  return n;
+}
+
+function tblMark(i, r, c) {
+  const blk = document.querySelector('#paper .blk[data-i="' + i + '"]');
+  if (!blk) return;
+  blk.querySelectorAll("td.on").forEach((td) => td.classList.remove("on"));
+  const td = blk.querySelector('td[data-r="' + r + '"][data-c="' + c + '"]');
+  if (td) td.classList.add("on");
+  const pos = blk.querySelector(".tblbar .pos");
+  if (pos) pos.textContent = "R" + (r + 1) + "C" + (c + 1) + " · " + tblDimText(tblGrid(i));
+}
+
+/* 表格增删行列：只改这张表的网格，保持其余块不动，改完照样"保存修订"重印 */
+function tblOp(op) {
+  const s = S.tblSel;
+  if (!s) return toast("先在要动的那一格里点一下，再按按钮", true);
+  const grid = tblGrid(s.i);
+  if (!grid.length) return;
+  const [nrow, ncol] = tblShape(grid);
+  let r = Math.min(s.r, nrow - 1);
+  let c = Math.min(s.c, ncol - 1);
+  let msg = "";
+  if (op === "row+") {
+    grid.splice(r + 1, 0, new Array(ncol).fill(""));
+    msg = "已在第 " + (r + 1) + " 行下方插入一行";
+  } else if (op === "col+") {
+    grid.forEach((row) => { while (row.length < ncol) row.push(""); row.splice(c + 1, 0, ""); });
+    msg = "已在第 " + (c + 1) + " 列右侧插入一列";
+  } else if (op === "row-") {
+    if (nrow <= 1) return toast("只剩一行了，再删整张表就没了", true);
+    grid.splice(r, 1);
+    r = Math.min(r, grid.length - 1);
+    msg = "已删除第 " + (s.r + 1) + " 行";
+  } else if (op === "col-") {
+    if (ncol <= 1) return toast("只剩一列了，再删整张表就没了", true);
+    grid.forEach((row) => row.splice(c, 1));
+    c = Math.min(c, ncol - 2);
+    msg = "已删除第 " + (s.c + 1) + " 列";
+  } else {
+    return;
+  }
+  S.tblSel = { i: s.i, r: r, c: c };
+  const blk = document.querySelector('#paper .blk[data-i="' + s.i + '"]');
+  if (blk) {
+    const b = S.byI[s.i] || { i: s.i };
+    blk.innerHTML = tblHtml(b, grid);
+    bindEditable(blk);
+    tblMark(s.i, r, c);
+    const t = blk.querySelector('textarea.edc[data-k="' + s.i + ":" + r + ":" + c + '"]');
+    if (t) t.focus();
+  }
+  markDirtySoon();
+  toast(msg + "，记得保存修订");
+}
+
+function bindEditable(root) {
+  root.querySelectorAll("textarea.edp").forEach((t) => {
     autoGrow(t);
     t.addEventListener("input", () => { autoGrow(t); markDirtySoon(); });
     t.addEventListener("keydown", edpEnterIndent);
   });
-  $$("#paper textarea.edc").forEach((t) => {
+  root.querySelectorAll("textarea.edc").forEach((t) => {
     autoGrow(t);
     t.addEventListener("input", () => { autoGrow(t); markDirtySoon(); });
+    t.addEventListener("input", () => tblMarkSel(t));
+    t.addEventListener("focus", () => tblMarkSel(t));
+    t.addEventListener("click", () => tblMarkSel(t));
   });
-  $("#rStat").textContent = S.blocks.length + " 块";
+}
+
+function tblMarkSel(t) {
+  const p = (t.dataset.k || "").split(":").map(Number);
+  if (p.length !== 3 || p.some((x) => isNaN(x))) return;
+  S.tblSel = { i: p[0], r: p[1], c: p[2] };
+  tblMark(p[0], p[1], p[2]);
 }
 
 function autoGrow(t) {
@@ -1895,19 +2033,21 @@ function markDirtySoon() {
      这样已有修订不会被这次提交冲掉，改回原文的项也会自然从 edits.json 里消失。
    - countUnsaved 对比 text（上次保存后的合并态）：只用来判断"这回改了没有"。 */
 function collectDiff() {
-  const paras = {}, cells = {};
+  const paras = {}, cells = {}, tables = {};
   $$("#paper textarea.edp").forEach((t) => {
     const i = +t.dataset.i, src = S.byI[i];
     if (src && t.value !== (src.orig != null ? src.orig : src.text)) paras[i] = t.value;
   });
-  $$("#paper textarea.edc").forEach((t) => {
-    const [bi, r, c] = t.dataset.k.split(":").map(Number);
-    const src = S.byI[bi];
-    const rows = src && (src.orig_rows || src.rows);
-    const old = rows && rows[r] ? rows[r][c] : null;
-    if (old != null && t.value !== old) cells[t.dataset.k] = t.value;
+  // 表格一律整张提交：这样增删行列和改字走同一条路，服务端不必分辨
+  // "这个下标是旧的还是新的"——插过行以后旧下标本来就全错位了。
+  (S.blocks || []).forEach((b) => {
+    if (b.kind !== "table") return;
+    const grid = tblGrid(b.i);
+    if (!grid.length) return;
+    if (tblSame(grid, b.orig_rows || [])) return;
+    tables[b.i] = grid;
   });
-  return { paras, cells };
+  return { paras, cells, tables };
 }
 
 function countUnsaved() {
@@ -1916,12 +2056,13 @@ function countUnsaved() {
     const src = S.byI[+t.dataset.i];
     if (src && t.value !== (src.text != null ? src.text : src.orig)) n++;
   });
-  $$("#paper textarea.edc").forEach((t) => {
-    const [bi, r, c] = t.dataset.k.split(":").map(Number);
-    const src = S.byI[bi];
-    const rows = src && src.rows;
-    const old = rows && rows[r] ? rows[r][c] : null;
-    if (old != null && t.value !== old) n++;
+  (S.blocks || []).forEach((b) => {
+    if (b.kind !== "table") return;
+    const grid = tblGrid(b.i);
+    if (!grid.length) return;
+    // 和"上次保存后的样子"（b.rows）比，才是"这一回改了没有"；
+    // 和 orig_rows 比会把上次存下的增删行列一直算成未保存。
+    n += tblDiffCount(grid, b.rows || []);
   });
   return n;
 }
@@ -1942,7 +2083,8 @@ function updateDirty() {
 
 async function saveEdits() {
   const d = collectDiff();
-  const n = Object.keys(d.paras).length + Object.keys(d.cells).length;
+  const n = Object.keys(d.paras).length + Object.keys(d.cells).length +
+    Object.keys(d.tables).length;
   if (!n) return toast("没有改动");
   const scrollY = $("#rightScroll").scrollTop;
   const btn = $("#edSave");
@@ -2305,6 +2447,15 @@ $("#leftScroll").addEventListener("scroll", () => {
 $("#rightScroll").addEventListener("scroll", () => {
   clearTimeout(onRightScroll._h);
   onRightScroll._h = setTimeout(onRightScroll, 70);
+});
+// 表格工具条的四个按钮（委托在 #paper 上：表格会整块重绘，绑在按钮上会掉）
+$("#paper").addEventListener("mousedown", (e) => {
+  const b = e.target.closest ? e.target.closest("[data-op]") : null;
+  if (b) e.preventDefault();       // 别把焦点从格子里抢走
+});
+$("#paper").addEventListener("click", (e) => {
+  const b = e.target.closest ? e.target.closest("[data-op]") : null;
+  if (b) { e.preventDefault(); tblOp(b.dataset.op); }
 });
 // Ctrl/⌘+S 保存修订；\ 切换只看结果
 document.addEventListener("keydown", (e) => {

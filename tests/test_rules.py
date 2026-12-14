@@ -1027,5 +1027,148 @@ class TestIssueNavigation(unittest.TestCase):
         self.assertIn("S.issues = null;", html)
 
 
+class TestTableStructure(unittest.TestCase):
+    """表格要能增删行列。
+
+    OCR 把 4 列认成 3 列时，此前只能去 Word 里补——而保存修订是按 blocks.json
+    重印的，Word 里补的列会连同填的字一起被冲掉，"看着能改，实际白改"。
+    这一版把整张表的网格也纳进修订：增删行列和改字走同一条重印路径。
+    """
+
+    def setUp(self):
+        import json
+        import shutil
+        import server
+        self.json, self.shutil, self.server = json, shutil, server
+        self.tmp = tempfile.mkdtemp()
+        self._work = server.WORK_DIR
+        server.WORK_DIR = self.tmp
+
+        class FakeH:
+            out = None
+
+            def _json(self, obj, code=200):
+                self.out = obj
+                return obj
+
+            def _err(self, msg, code=400):
+                self.out = {"ok": False, "error": msg, "code": code}
+                return self.out
+
+        # _rebuild 在"全清空"时会回调 _reset_edits，替身得借来真身的那两个方法
+        FakeH._reset_edits = server.Handler._reset_edits
+        FakeH._blocks_from_docx = server.Handler._blocks_from_docx
+        self.h = FakeH()
+
+    def tearDown(self):
+        self.server.WORK_DIR = self._work
+        self.shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _job(self, rows, opts=None):
+        j = self.server.Job("7ab0c1d2", "t.pdf", os.path.join(self.tmp, "t.pdf"), opts or {})
+        with open(j.blocks, "w", encoding="utf-8") as f:
+            self.json.dump([{"kind": "para", "text": "表前说明。", "level": 0, "page": 1, "rows": []},
+                            {"kind": "table", "text": "", "level": 0, "page": 1, "rows": rows}],
+                           f, ensure_ascii=False)
+        return j
+
+    def _write_edits(self, j, tables=None, cells=None):
+        with open(j.edits, "w", encoding="utf-8") as f:
+            self.json.dump({"paras": {}, "cells": cells or {}, "tables": tables or {}},
+                           f, ensure_ascii=False)
+
+    def test_clean_grid_pads_ragged_rows(self):
+        """插一行空行只有 0 个格子，参差下去 docx 会印出缺格子的表。"""
+        got = self.server._clean_grid([["a"], ["b", "c"], ["d", "e", "f"]])
+        self.assertEqual(got, [["a", "", ""], ["b", "c", ""], ["d", "e", "f"]])
+
+    def test_clean_grid_rejects_junk(self):
+        for bad in ([], [[]], "x", [["a"], "b"], [["a"], None]):
+            self.assertIsNone(self.server._clean_grid(bad), repr(bad))
+        self.assertIsNotNone(self.server._clean_grid([[1, 2]]))
+
+    def test_editable_prefers_saved_grid(self):
+        """增删过行列的表，_editable 要回网格态，且 orig_rows 仍是原稿（前端拿它做 diff 基准）。"""
+        j = self._job([["序号", "项目"], ["1", "外观"]])
+        self._write_edits(j, tables={"1": [["序号", "项目", "结果"],
+                                           ["1", "外观", "合格"],
+                                           ["2", "尺寸", "合格"]]})
+        out = self.server.Handler._editable(self.h, j)
+        tbl = [b for b in out["blocks"] if b["kind"] == "table"][0]
+        self.assertEqual([len(r) for r in tbl["rows"]], [3, 3, 3])
+        self.assertEqual(len(tbl["rows"]), 3)
+        self.assertEqual(len(tbl["orig_rows"]), 2)
+        self.assertTrue(tbl["edited"])
+
+    def test_rebuild_prints_grid_and_logs_structure(self):
+        j = self._job([["序号", "项目"], ["1", "外观"]], {"format": "docx"})
+        grid = [["序号", "项目", "结果"], ["1", "外观", "合格"],
+                ["", "", ""], ["2", "尺寸", "合格"]]
+        err = self.server.Handler._rebuild(self.h, j, {"tables": {"1": grid}})
+        self.assertEqual(err, "", err)
+        from docx import Document
+        t = Document(j.docx).tables[0]
+        self.assertEqual((len(t.rows), len(t.columns)), (4, 3))
+        self.assertEqual([c.text for c in t.rows[3].cells], ["2", "尺寸", "合格"])
+        log = open(j.changelog, encoding="utf-8").read()
+        self.assertIn("加 2 行", log)
+        self.assertIn("加 1 列", log)
+        # 结构变了就只记一条：插行会让后面每行下移，逐格比等于把整表算成改了字
+        self.assertEqual(log.count("| 1 |"), 1)
+        self.assertNotIn("| 2 |", log)
+        saved = self.json.load(open(j.edits, encoding="utf-8"))
+        self.assertEqual(saved["tables"]["1"], grid)
+
+    def test_cells_ignored_for_gridded_block(self):
+        """整表重排后旧下标已经错位，再按 cells 改一遍会把字写到别的格子里。"""
+        j = self._job([["A", "B"], ["C", "D"]], {"format": "docx"})
+        err = self.server.Handler._rebuild(
+            self.h, j, {"tables": {"1": [["A", "B"], ["C", "D"], ["E", "F"]]},
+                        "cells": {"1:0:0": "应该被忽略"}})
+        self.assertEqual(err, "", err)
+        saved = self.json.load(open(j.edits, encoding="utf-8"))
+        self.assertEqual(saved["cells"], {})
+        from docx import Document
+        t = Document(j.docx).tables[0]
+        self.assertEqual([c.text for c in t.rows[0].cells], ["A", "B"])
+
+    def test_all_empty_still_resets(self):
+        """多了 tables 这个键以后，"三样都空就回退原稿"不能被漏判。"""
+        j = self._job([["A", "B"]], {"format": "docx"})
+        self._write_edits(j, tables={"1": [["A", "B"], ["C", "D"]]})
+        self.assertTrue(os.path.isfile(j.edits))
+        err = self.server.Handler._rebuild(self.h, j, {"paras": {}, "cells": {}, "tables": {}})
+        self.assertEqual(err, "", err)
+        self.assertFalse(os.path.isfile(j.edits))
+
+    def test_grid_for_non_table_block_is_dropped(self):
+        j = self._job([["A", "B"]], {"format": "docx"})
+        err = self.server.Handler._rebuild(self.h, j, {"paras": {"0": "表前说明改。"},
+                                                       "tables": {"0": [["x"]]}})
+        self.assertEqual(err, "", err)
+        saved = self.json.load(open(j.edits, encoding="utf-8"))
+        self.assertNotIn("0", saved.get("tables") or {})
+
+    def test_edits_count_includes_tables(self):
+        import json
+        p = os.path.join(self.tmp, "e.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"paras": {"0": "a"}, "cells": {}, "tables": {"1": [["x"]]}}, f)
+        self.assertEqual(self.server._edits_count(p), 2)
+
+    def test_frontend_wires_table_ops(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        for s in ("function tblHtml", "function tblOp", "function tblGrid",
+                  'data-op="row+"', 'data-op="col+"', 'data-op="row-"', 'data-op="col-"'):
+            self.assertIn(s, html)
+        # 增删行列和改字必须同一次提交，否则重印时网格被 cells 覆盖掉
+        self.assertIn("tables[b.i] = grid", html)
+        # "这一回改了没有"要和上次保存后的样子比，不然存完还一直显示未保存
+        self.assertIn("tblDiffCount(grid, b.rows || [])", html)
+        # 满一行/一列时不能删成没有表
+        self.assertIn("再删整张表就没了", html)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
