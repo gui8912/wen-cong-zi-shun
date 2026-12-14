@@ -207,6 +207,18 @@
   .doc table{border-collapse:collapse;width:100%;margin:10px 0;font-size:13px;font-family:"Microsoft YaHei",sans-serif}
   .doc td,.doc th{border:1px solid #999;padding:5px 8px;text-indent:0}
   .doc .tw{overflow:auto}
+  /* 在线改字：编辑态直接盖在成稿上，所见即所得，不用另开一屏 */
+  .doc textarea.edp{
+    width:100%;box-sizing:border-box;border:1px dashed #7aa2d0;border-radius:6px;
+    background:#fffef8;color:#1a1a1a;font:15px/1.9 "SimSun","Songti SC",serif;
+    padding:4px 6px;margin:0 0 .55em;resize:vertical;text-indent:0;
+  }
+  .doc h3 textarea.edp{font-family:"Microsoft YaHei",sans-serif;font-weight:700}
+  .doc input.edc{
+    width:100%;box-sizing:border-box;border:1px dashed #7aa2d0;border-radius:4px;
+    background:#fffef8;color:#1a1a1a;font:13px/1.6 "Microsoft YaHei",sans-serif;padding:3px 5px;
+  }
+  .doc textarea.edp:focus,.doc input.edc:focus{outline:2px solid #2f6fd0;border-color:transparent;background:#fff}
   .mdview{
     background:#f7f7f4;color:#1a1a1a;border-radius:10px;padding:18px 20px;
     max-height:520px;overflow:auto;margin:0;white-space:pre-wrap;word-break:break-word;
@@ -359,7 +371,7 @@ const $ = (s) => document.querySelector(s);
 const el = (tag, cls, html) => { const n = document.createElement(tag); if (cls) n.className = cls; if (html != null) n.innerHTML = html; return n; };
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
-const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, mdText: null, logs: [] };
+const S = { upload: null, jobs: [], cur: null, es: null, tab: "overview", page: 1, pages: 0, blocks: null, mdText: null, logs: [], editing: false, editBlocks: null };
 
 function toast(msg, bad) {
   const t = $("#toast"); t.textContent = msg; t.className = "toast on" + (bad ? " bad" : "");
@@ -562,6 +574,7 @@ async function openJob(id) {
   if (S.es) { S.es.close(); S.es = null; }
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
   S.tab = "overview"; S.page = 1; S.blocks = null; S.mdText = null; S.logs = [];
+  S.editing = false; S.editBlocks = null;
   $("#listView").style.display = "none";
   $("#detailView").style.display = "";
   $("#detailView").innerHTML = '<div class="empty">载入中…</div>';
@@ -713,8 +726,11 @@ function renderOverview() {
     (j.has_md ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/md" download>下载 Markdown</a>' : "") +
     (j.has_docx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/docx" download>' +
       (j.format === "md" ? "下载 Word（自检底稿）" : "下载 Word") + "</a>" : "") +
+    (j.has_xlsx ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/xlsx" download>下载表格 xlsx</a>' : "") +
     (j.has_report ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/report" download>自检报告</a>' : "") +
     (j.has_doubts ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/doubts" download>存疑清单</a>' : "") +
+    (j.has_edits ? '<a class="btn ghost" href="/api/jobs/' + j.id + '/changelog" download>修订记录（' +
+      (j.edits_count || 0) + "）</a>" : "") +
     '<button class="btn ghost" id="openDir">打开所在文件夹</button>' +
     '<button class="btn ghost" id="retryBtn">按新参数重跑</button>' +
     (j.status === "running" ? '<button class="btn danger" id="cancelBtn">取消</button>' : "") +
@@ -809,7 +825,49 @@ async function loadDocx() {
 function paintBlocks() {
   const host = $("#pane-docx");
   if (!host) return;
-  let h = '<div class="doc">';
+  if (!S.editing && !S.blocks) return;
+  let h = '<div class="acts" style="margin:0 0 10px">';
+  if (S.editing) {
+    h += '<button class="btn" id="edSave">保存修订并重生成稿</button>' +
+         '<button class="btn ghost" id="edCancel">取消</button>' +
+         (S.cur.has_edits ? '<button class="btn danger" id="edReset">撤销全部修订</button>' : "") +
+         '<span class="hint" style="align-self:center">直接改文字/单元格；保存后按同一套版式重印，并生成修订记录</span>';
+  } else {
+    h += '<button class="btn ghost" id="edStart">在线改字</button>' +
+         (S.cur.has_edits
+           ? '<span class="hint" style="align-self:center">已人工修订 ' + (S.cur.edits_count || 0) +
+             ' 处，可用上方「修订记录」逐条核对</span>'
+           : "");
+  }
+  h += "</div>";
+
+  if (S.editing && S.editBlocks) {
+    h += '<div class="doc">';
+    S.editBlocks.forEach((b) => {
+      if (b.kind === "table") {
+        h += '<div class="tw"><table>' + (b.rows || []).map((r, ri) =>
+          "<tr>" + r.map((c, ci) =>
+            '<td><input class="edc" data-k="' + b.i + ":" + ri + ":" + ci +
+            '" value="' + esc(c) + '"></td>').join("") + "</tr>").join("") + "</table></div>";
+      } else if (b.kind === "h") {
+        h += '<h3><textarea class="edp" data-i="' + b.i + '">' + esc(b.text) + "</textarea></h3>";
+      } else {
+        h += '<textarea class="edp" data-i="' + b.i + '">' + esc(b.text) + "</textarea>";
+      }
+    });
+    h += "</div>";
+    host.innerHTML = h;
+    host.querySelectorAll("textarea.edp").forEach((t) => {
+      t.style.height = Math.max(30, t.scrollHeight + 4) + "px";
+    });
+    $("#edSave").onclick = saveEdits;
+    $("#edCancel").onclick = () => { S.editing = false; S.editBlocks = null; paintBlocks(); };
+    const rs = $("#edReset");
+    if (rs) rs.onclick = resetEdits;
+    return;
+  }
+
+  h += '<div class="doc">';
   S.blocks.forEach((b) => {
     if (b.kind === "table") {
       h += '<div class="tw"><table>' + b.rows.map((r) =>
@@ -822,6 +880,69 @@ function paintBlocks() {
   });
   h += "</div>";
   host.innerHTML = h;
+  const eb = $("#edStart");
+  if (eb) eb.onclick = startEdit;
+}
+
+async function startEdit() {
+  S.editBlocks = null;
+  try {
+    const r = await api("/api/jobs/" + S.cur.id + "/editable");
+    S.editBlocks = r.blocks;
+    S.editing = true;
+    paintBlocks();
+    toast("可直接改字；只提交改过的段落与单元格");
+  } catch (e) { toast(e.message, true); }
+}
+
+function editDiff() {
+  const paras = {}, cells = {};
+  const byIdx = {};
+  (S.editBlocks || []).forEach((b) => { byIdx[b.i] = b; });
+  document.querySelectorAll("#pane-docx textarea.edp").forEach((t) => {
+    const i = +t.dataset.i, src = byIdx[i];
+    if (src && t.value !== src.text) paras[i] = t.value;
+  });
+  document.querySelectorAll("#pane-docx input.edc").forEach((t) => {
+    const [bi, r, c] = t.dataset.k.split(":").map(Number);
+    const src = byIdx[bi];
+    const old = src && src.rows && src.rows[r] ? src.rows[r][c] : null;
+    if (old !== null && t.value !== old) cells[t.dataset.k] = t.value;
+  });
+  return { paras, cells };
+}
+
+async function saveEdits() {
+  const d = editDiff();
+  const n = Object.keys(d.paras).length + Object.keys(d.cells).length;
+  if (!n) return toast("没有改动");
+  const btn = $("#edSave");
+  if (btn) { btn.disabled = true; btn.textContent = "重生成稿…"; }
+  try {
+    const r = await api("/api/jobs/" + S.cur.id + "/edits", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d)
+    });
+    S.editing = false; S.editBlocks = null; S.blocks = null;
+    S.cur = r.job;
+    await loadJobs();
+    await loadDocx();
+    toast("已重新生成，累计修订 " + r.count + " 处");
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = "保存修订并重生成稿"; }
+  }
+}
+
+async function resetEdits() {
+  if (!confirm("撤销全部人工修订，恢复到 OCR 原稿？")) return;
+  try {
+    const r = await api("/api/jobs/" + S.cur.id + "/edits/reset", { method: "POST" });
+    S.editing = false; S.editBlocks = null; S.blocks = null;
+    S.cur = r.job;
+    await loadJobs();
+    await loadDocx();
+    toast("已恢复 OCR 原稿");
+  } catch (e) { toast(e.message, true); }
 }
 
 function loadPages() {
@@ -843,6 +964,7 @@ function loadPages() {
       '<span class="lg"><i style="background:#a855f7"></i>水印</span>' +
       '<span class="lg"><i style="background:#38bdf8"></i>底纹</span>' +
       '<span class="lg"><i style="background:#f43f5e"></i>印章残字</span>' +
+      '<span class="sm" id="skewTag" style="margin-left:auto;color:#eab308"></span>' +
     "</div>" +
     '<div class="pv"><div><div class="full"><div class="pagewrap">' +
     '<img id="bigPage" src="/api/jobs/' + S.cur.id + "/page/" + S.page + '">' +
@@ -883,6 +1005,9 @@ async function drawOverlay() {
   const showDeco = !$("#ovDeco") || $("#ovDeco").checked;
   const onlyOdd = $("#ovOnly") && $("#ovOnly").checked;
   svg.setAttribute("viewBox", "0 0 " + d.w + " " + d.h);
+  // 预览图已按 OCR 时的角度摆正（否则叠加层会整体偏），这里说明一声
+  const tag = $("#skewTag");
+  if (tag) tag.textContent = d.skew ? "本页已纠偏 " + d.skew + "°" : "";
   let h = "";
   // 装饰层剔除：水印紫 / 浅灰底纹蓝 / 印章残字红，虚线框区别于文字行
   if (showDeco && d.deco) {

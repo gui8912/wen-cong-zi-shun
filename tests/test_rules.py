@@ -20,6 +20,7 @@ import docx
 import numpy as np
 
 import deco_filter
+import deskew
 import docx_style
 import md_out
 import para_rules
@@ -257,6 +258,155 @@ class TestLanding(unittest.TestCase):
         import server
         self.assertNotEqual(server._cache_signature({"format": "docx"}),
                             server._cache_signature({"format": "md"}))
+
+    def test_cache_signature_separates_deskew_and_xlsx(self):
+        """纠偏开关、xlsx 开关都会改变产物，必须进签名。"""
+        import server
+        base = {"format": "docx"}
+        self.assertNotEqual(server._cache_signature(base),
+                            server._cache_signature(dict(base, deskew="off")))
+        self.assertNotEqual(server._cache_signature(base),
+                            server._cache_signature(dict(base, xlsx=False)))
+
+
+class TestDeskew(unittest.TestCase):
+    """歪斜纠偏：估角、同尺寸旋转、守门条件。"""
+
+    @staticmethod
+    def _page(angle=0.0):
+        """造一页有文本行的图，可选先歪 angle 度。"""
+        import cv2
+        img = np.full((900, 700, 3), 255, np.uint8)
+        for i in range(14):
+            y = 90 + i * 52
+            cv2.putText(img, "Article one of the regulation text 2026", (60, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20, 20, 20), 2, cv2.LINE_AA)
+        return deskew.rotate_keep_size(img, angle) if angle else img
+
+    def test_estimate_is_accurate_and_signed(self):
+        """真值 +2.0° 的页面，估出的建议角应是 -2.0°（转回来），误差 ≤0.4°。"""
+        est = deskew.estimate_skew(self._page(2.0))
+        self.assertLess(abs(est + 2.0), 0.4)
+
+    def test_straight_page_is_left_alone(self):
+        """本来就平的页面不能被"纠"歪。"""
+        self.assertEqual(deskew.estimate_skew(self._page(0.0)), 0.0)
+
+    def test_rotation_keeps_size(self):
+        """旋转必须尺寸不变：整套坐标（行框/表框/叠加层）都按这套像素走。"""
+        img = self._page(1.5)
+        out = deskew.rotate_keep_size(img, -1.5)
+        self.assertEqual(out.shape, img.shape)
+
+    def test_mode_switch(self):
+        """off 不转；数字强制转；超范围被夹到 6°。"""
+        img = self._page(2.0)
+        self.assertEqual(deskew.maybe_deskew(img, "off")[1], 0.0)
+        self.assertEqual(deskew.maybe_deskew(img, "2.5")[1], 2.5)
+        self.assertEqual(deskew.maybe_deskew(img, "9")[1], 6.0)
+
+    def test_blank_page_is_not_rotated(self):
+        """空白页没有墨迹，投影法无从判断，必须原样返回。"""
+        blank = np.full((600, 500, 3), 255, np.uint8)
+        self.assertEqual(deskew.estimate_skew(blank), 0.0)
+
+
+class TestXlsx(unittest.TestCase):
+    """表格导出 xlsx：多表分 sheet、长编号保持文本、表头加粗。"""
+
+    def _write(self, tables):
+        import xlsx_out
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "t.xlsx")
+        xlsx_out.write_xlsx(tables, p)
+        return p
+
+    def test_one_sheet_per_table(self):
+        import xlsx_out  # noqa: F401
+        p = self._write([{"rows": [["a", "b"], ["1", "2"]], "page": 1},
+                         {"rows": [["x"], ["y"]], "page": 2}])
+        import zipfile
+        z = zipfile.ZipFile(p)
+        names = [n for n in z.namelist() if n.startswith("xl/worksheets/")]
+        self.assertEqual(len(names), 2)
+
+    def test_long_id_stays_text(self):
+        """13 位编号写成数值会被 Excel 显示成 4.50902E+12 —— 必须保持文本。"""
+        p = self._write([{"rows": [["编号"], ["4509024135461"]], "page": 1}])
+        import zipfile
+        xml = zipfile.ZipFile(p).read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn('t="inlineStr"', xml)
+        self.assertIn("4509024135461", xml)
+        self.assertNotIn("<v>4509024135461</v>", xml)
+
+    def test_leading_zero_stays_text(self):
+        p = self._write([{"rows": [["证号"], ["000123"]], "page": 1}])
+        import zipfile
+        xml = zipfile.ZipFile(p).read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn("000123", xml)
+        self.assertNotIn("<v>000123</v>", xml)
+
+    def test_short_number_is_numeric(self):
+        """数量/页码这类短数字仍应是数值，方便在 Excel 里求和。"""
+        p = self._write([{"rows": [["数量"], ["12"]], "page": 1}])
+        import zipfile
+        xml = zipfile.ZipFile(p).read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn("<v>12</v>", xml)
+
+    def test_sheet_name_is_sanitised(self):
+        import xlsx_out
+        self.assertEqual(xlsx_out._sheet_name(1, "表", 3), "表1·第3页")
+        self.assertNotIn(":", xlsx_out._sheet_name(1, "a:b", 0))
+
+
+class TestApplyEdits(unittest.TestCase):
+    """在线改字：只存差异、按块重印、生成修订记录。"""
+
+    def _blocks(self):
+        return [{"kind": "para", "text": "原文第一段", "level": 1, "page": 1},
+                {"kind": "para", "text": "原文第二段", "level": 0, "page": 1},
+                {"kind": "table", "rows": [["表头", "值"], ["编号", "0001"]], "page": 1}]
+
+    def test_para_and_cell_edits(self):
+        import apply_edits as A
+        blocks = self._blocks()
+        changes = A.apply_edits(blocks, {"paras": {"1": "改后第二段"},
+                                         "cells": {"2:1:1": "0002"}})
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(blocks[1]["text"], "改后第二段")
+        self.assertEqual(blocks[2]["rows"][1][1], "0002")
+
+    def test_noop_edit_is_not_logged(self):
+        """值没变的"改动"不该进修订记录（否则记录会被灌水）。"""
+        import apply_edits as A
+        blocks = self._blocks()
+        changes = A.apply_edits(blocks, {"paras": {"1": "原文第二段"}, "cells": {}})
+        self.assertEqual(changes, [])
+
+    def test_rebuild_keeps_style(self):
+        """重建必须还是定稿版式，不能退化成默认 Word 样式。"""
+        import apply_edits as A
+        raw = self._blocks()
+        raw[1]["level"] = 0
+        blocks = A.to_blocks(raw)
+        d = tempfile.mkdtemp()
+        out = os.path.join(d, "o.docx")
+        P.write_output(blocks, out, "docx")
+        doc = docx.Document(out)
+        self.assertEqual(round(doc.sections[0].left_margin.mm), 20)
+        self.assertEqual(doc.styles["Normal"].font.size.pt, 14)
+        body = [p for p in doc.paragraphs if p.text.strip()]
+        self.assertEqual(body[0].style.name, "Heading 1")
+
+    def test_change_log_lists_old_and_new(self):
+        import apply_edits as A
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "log.md")
+        A.write_change_log([("第 2 块", "旧的", "新的")], p)
+        txt = open(p, encoding="utf-8").read()
+        self.assertIn("旧的", txt)
+        self.assertIn("新的", txt)
+        self.assertIn("共 **1** 处修订", txt)
 
 
 if __name__ == "__main__":

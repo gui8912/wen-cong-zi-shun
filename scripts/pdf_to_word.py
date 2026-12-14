@@ -71,6 +71,9 @@ try:                                    # 有框表：以印刷框线重建行�
 except Exception:
     table_grid = None
 
+import deskew                            # 歪斜纠偏（纯 cv2，随流水线一起装）
+import xlsx_out                          # 表格导出 xlsx（纯标准库 zipfile）
+
 try:                                    # 复杂图形（流程图/示意图）：检测后截图插入
     import figure_detect
 except Exception:
@@ -293,6 +296,29 @@ def _crop_figure(doc, page_idx: int, box: Sequence[float], out_png: str,
                               clip=r, alpha=False)
         os.makedirs(os.path.dirname(out_png), exist_ok=True)
         pix.save(out_png)
+        return True
+    except Exception:
+        return False
+
+
+def _crop_from_img(img: np.ndarray, box: Sequence[float], out_png: str,
+                   pad: float = 8.0) -> bool:
+    """按 canonical 300dpi box 从已渲染（可能已纠偏）的整页图里裁图。
+
+    纠偏过的页不能再用 PDF clip 取图：PDF 里是歪的，裁出来和正文斜向对不上。
+    """
+    try:
+        import cv2
+        h, w = img.shape[:2]
+        x0 = max(0, int(box[0] - pad))
+        y0 = max(0, int(box[1] - pad))
+        x1 = min(w, int(box[2] + pad))
+        y1 = min(h, int(box[3] + pad))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            return False
+        os.makedirs(os.path.dirname(out_png) or ".", exist_ok=True)
+        crop = img[y0:y1, x0:x1]
+        cv2.imwrite(out_png, cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
         return True
     except Exception:
         return False
@@ -802,20 +828,36 @@ def _run_ocr(ocr, img, strategy="rapidocr"):
 
 
 # --------------------------------------------------------------------------- 三层流水线
-def _preprocess_page(page, idx, debug, render_dpi):
-    """层一：渲染 + 图像层预处理（印章涂白，默认关闭）。返回 (img, ph, pw, stamp_regions)。"""
+def _preprocess_page(page, idx, debug, render_dpi, deskew_mode: str = "auto"):
+    """层一：渲染 + 图像层预处理（歪斜纠偏、印章涂白）。返回 (img, ph, pw, stamp_regions, skew)。"""
     img = _render(page, dpi=render_dpi)
     ph, pw = img.shape[:2]
+    skew = 0.0
+    # 歪斜纠偏放在最前面：后面所有检测（表格框线、表格裁剪、文字行、底纹判定）
+    # 都假设文字是水平的，先摆正再检测，误差不会一路传下去。
+    try:
+        img, skew = deskew.maybe_deskew(img, deskew_mode)
+        if skew and debug:
+            print(f"[page {idx+1}] deskew {skew:+.2f}deg")
+    except Exception as e:
+        # 纠偏失败不该毁掉整页转换，但必须留痕（--deskew off 可复现）
+        print(f"[page {idx+1}] deskew skipped: {e}")
+        skew = 0.0
     stamp_regions: List[dict] = []
     # 默认不涂白：实测某公章下压着一条水平清晰的具体日期文字，
     # 正是「备案日期」取值；涂白等于删真数据。环形残字交给行级判据处理。
     if deco_filter is not None and getattr(deco_filter, "WHITEN_STAMPS", False):
         try:
             img, stamp_regions = deco_filter.whiten_red_stamps(img)
+            if skew:
+                stamp_regions = [
+                    dict(s, box=deskew.rotate_box(s["box"], skew, (pw, ph)))
+                    if isinstance(s, dict) and s.get("box") else s
+                    for s in stamp_regions]
         except Exception as e:
             if debug:
                 print(f"[page {idx+1}] stamp whiten failed: {e}")
-    return img, ph, pw, stamp_regions
+    return img, ph, pw, stamp_regions, skew
 
 
 def _filter_deco(raw_items, img, debug, idx):
@@ -896,9 +938,13 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
                       debug: bool, borderless: bool = True,
                       render_dpi: int = CANON_DPI,
                       ocr_strategy: str = "rapidocr",
-                      table_strategy: str = "auto") -> Tuple[List[Line], List[Table]]:
+                      table_strategy: str = "auto",
+                      deskew_mode: str = "auto") -> Tuple[List[Line], List[Table]]:
     # 层一：渲染 + 图像预处理
-    img, ph, pw, stamp_regions = _preprocess_page(page, idx, debug, render_dpi)
+    img, ph, pw, stamp_regions, skew = _preprocess_page(
+        page, idx, debug, render_dpi, deskew_mode)
+    # 页级旁路信息（沿用 last_deco 的写法，避免改返回值结构影响所有调用方）
+    process_scan_page.last_skew = skew
     lines: List[Line] = []
     tables: List[Table] = []
     table_boxes: List[Tuple[int, int, int, int]] = []
@@ -1193,11 +1239,12 @@ def _grade_headings(blocks: List[Block], med_h: float) -> int:
 
 # ----------------------------------------------------------------------------- page cache
 def _cache_tag(args) -> str:
-    # v2: 装饰层过滤 + 框线重建上线，旧缓存不可复用（那时会把水印读成正文）
-    return (f"v3-dpi{args.dpi}-{args.table_mode}-"
+    # v4: 新增歪斜纠偏，纠偏开关会改变 OCR 结果，必须进 tag（v3 缓存不可复用）
+    return (f"v4-dpi{args.dpi}-{args.table_mode}-"
             f"{'nobl' if args.no_borderless else 'bl'}-"
             f"{'small' if args.fast_ocr else 'medium'}-r{args.retry_low_score:g}-"
-            f"o{getattr(args, 'ocr_strategy', 'rapidocr')}-t{getattr(args, 'table_strategy', 'auto')}")
+            f"o{getattr(args, 'ocr_strategy', 'rapidocr')}-t{getattr(args, 'table_strategy', 'auto')}-"
+            f"ds{getattr(args, 'deskew', 'auto')}")
 
 
 def _cache_path(cache_dir: str, idx: int, tag: str) -> str:
@@ -1612,6 +1659,12 @@ def main(argv=None):
     ap.add_argument("--table-strategy", default="auto",
                     choices=sorted(TABLE_CHAINS), help="table strategy chain (default auto)")
     ap.add_argument("--audit-json", default="", help="dump per-line OCR底稿 JSON to this path for line-by-line verification")
+    ap.add_argument("--xlsx", default="",
+                    help="also export detected tables to this .xlsx (one sheet per table; "
+                         "long ids kept as text so Excel does not turn them into 4.5E+12)")
+    ap.add_argument("--blocks-json", default="",
+                    help="dump the final block list here; the workbench uses it to rebuild "
+                         "the document after manual text edits")
     ap.add_argument("--retry-low-score", type=float, default=0.90,
                     help="page-level cascade: re-OCR a page at --retry-dpi when more than 15%% of its "
                          "lines score below this (0 disables)")
@@ -1619,6 +1672,9 @@ def main(argv=None):
                     help="render dpi for the retry pass (default 400)")
     ap.add_argument("--cache-dir", default="",
                     help="reuse per-page OCR results from this dir (page-level checkpointing)")
+    ap.add_argument("--deskew", default="auto",
+                    help="skew correction: auto (default, estimate per page) | off | "
+                         "an explicit angle in degrees (max 6)")
     ap.add_argument("--models-dir", default="",
                     help="PP-OCRv6 medium weights dir; default: PDF2WORD_MODELS_DIR / "
                          "models/PP-OCRv6 / RapidOCR's own PPOCRV6 medium weights")
@@ -1660,6 +1716,7 @@ def main(argv=None):
     all_lines: List[Line] = []
     all_tables: List[Table] = []
     deco_pages: dict = {}          # page idx -> 装饰层剔除统计
+    skews: dict = {}               # page(1-based) -> 实际纠偏角度，0 不入表
     heights = []
     widths = []
     t0 = time.time()
@@ -1680,8 +1737,11 @@ def main(argv=None):
                                        args.debug, borderless=not args.no_borderless,
                                        render_dpi=args.dpi,
                                        ocr_strategy=args.ocr_strategy,
-                                       table_strategy=args.table_strategy)
+                                       table_strategy=args.table_strategy,
+                                       deskew_mode=args.deskew)
             deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
+            if getattr(process_scan_page, "last_skew", 0.0):
+                skews[idx + 1] = process_scan_page.last_skew
             # 页面级置信度回落：只有"多数行都糊"的页才值得付双倍代价重跑
             if args.retry_low_score > 0 and args.retry_dpi > args.dpi and ls:
                 low = [l for l in ls if l.score < args.retry_low_score]
@@ -1692,8 +1752,11 @@ def main(argv=None):
                                                  args.debug, borderless=not args.no_borderless,
                                                  render_dpi=args.retry_dpi,
                                                  ocr_strategy=args.ocr_strategy,
-                                                 table_strategy=args.table_strategy)
+                                                 table_strategy=args.table_strategy,
+                                                 deskew_mode=args.deskew)
                     deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
+                    if getattr(process_scan_page, "last_skew", 0.0):
+                        skews[idx + 1] = process_scan_page.last_skew
                     ok, why = _retry_verdict(ls, ts, ls2, ts2)
                     if not ok:
                         print(f"[page {idx+1}] retry rejected: {why}", flush=True)
@@ -1720,6 +1783,7 @@ def main(argv=None):
     # 用 PDF 矢量绘图 + 嵌入图检测图形区，原样截图插入 Word 对应位置。
     all_figures: List[Dict[str, Any]] = []
     fig_dir = os.path.join(os.path.dirname(out), "figures")
+    _fig_pages: Dict[int, np.ndarray] = {}
     if not args.no_figures and figure_detect is not None:
         for idx in range(total):
             pw = widths[idx] * scale_ref if idx < len(widths) else adj_h * 0.707
@@ -1741,7 +1805,16 @@ def main(argv=None):
                 if area_frac < args.figure_min_area / 100.0:
                     continue
                 png = os.path.join(fig_dir, f"p{idx+1:03d}_f{fi+1}.png")
-                if not _crop_figure(doc, idx, box, png):
+                # 纠偏页必须从摆正后的整页图裁，否则截图是歪的、和图内文字对不上
+                ang = skews.get(idx + 1, 0.0)
+                if ang:
+                    if idx not in _fig_pages:
+                        _fig_pages[idx] = deskew.rotate_keep_size(
+                            _render(doc[idx], dpi=CANON_DPI), ang)
+                    ok = _crop_from_img(_fig_pages[idx], box, png)
+                else:
+                    ok = _crop_figure(doc, idx, box, png)
+                if not ok:
                     continue
                 # 图内文字已原样在截图里，从正文流剔除，避免"框内字 + 截图"两遍。
                 # 标 drop 而非物理删除，base.json 里仍可查（丢字留痕），
@@ -1815,6 +1888,9 @@ def main(argv=None):
             # 被当作装饰层剔除的东西（斜向水印/浅灰底纹/红章残字），逐页记账，
             # 自检报告里会写明——静默丢字是红线，必须留痕。
             "decorative": {str(k + 1): v for k, v in deco_pages.items() if v},
+            # 歪斜纠偏：页码 -> 实际旋转角（度）。工作台逐页对照按同角度摆正预览图，
+            # 保证叠加层坐标与 OCR 时看到的像素完全一致。
+            "skews": {str(k): v for k, v in sorted(skews.items())},
             # 复杂图形截图：页码 / box / 截图路径 / 来源，逐件留痕
             "figures": all_figures,
         }
@@ -1826,6 +1902,27 @@ def main(argv=None):
             print(f"[audit] 底稿 -> {ap_path} ({len(audit['lines'])} lines)")
 
     write_output(blocks, out, args.format)
+    # 表格另存 xlsx：台账/备案表最常见的下一步就是把表格拿去统计，
+    # 与其让人从 Word 里再复制一遍（长编号一定被 Excel 吃掉），不如直接给文件。
+    if args.xlsx:
+        xp = os.path.abspath(args.xlsx)
+        ts = [{"rows": t.rows, "page": t.page + 1} for t in all_tables if t.rows]
+        if ts:
+            xlsx_out.write_xlsx(ts, xp)
+            print(f"OK(xlsx) -> {xp} ({len(ts)} sheets)")
+        else:
+            print("[xlsx] no tables detected, skipped")
+    # 成稿块序列落盘：工作台"在线改字"靠它重建成稿，改字不必重跑 OCR
+    if args.blocks_json:
+        bp = os.path.abspath(args.blocks_json)
+        os.makedirs(os.path.dirname(bp) or ".", exist_ok=True)
+        payload = [{"kind": b.kind, "text": b.text, "rows": b.rows, "level": b.level,
+                    "page": b.page + 1, "img": b.img}
+                   for b in blocks if b.kind != "figure" or b.img]
+        with open(bp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
+        if args.debug:
+            print(f"[blocks] -> {bp} ({len(payload)})")
     # md 交付时同一遍 OCR 顺手写一份 docx：自检脚本按 docx 结构比对，
     # 再跑一次转换只为审计等于把 OCR 成本翻倍。
     if args.also_docx:
@@ -1836,7 +1933,7 @@ def main(argv=None):
             print(f"OK(docx) -> {also}")
     print(f"OK -> {out}")
     print(f"format={args.format} pages={total} paragraphs={len(paras)} tables={len(all_tables)} "
-          f"figures={len(all_figures)} "
+          f"figures={len(all_figures)} deskewed={len(skews)} "
           f"lines_dropped={sum(1 for l in all_lines if l.drop)} "
           f"headings={graded} merged_tables={merged_tables} cache_hits={hit} "
           f"elapsed={time.time()-t0:.1f}s")

@@ -65,7 +65,8 @@ def _cache_signature(opts: dict) -> str:
     """参数签名：任何影响转换结果的参数都必须进来，漏一个就会误用旧结果。"""
     keys = ("dpi", "table_mode", "table_pages", "borderless", "retry",
             "fast_ocr", "retry_low_score", "retry_dpi",
-            "verify", "verify_pages", "figures", "figure_min_area", "format")
+            "verify", "verify_pages", "figures", "figure_min_area", "format",
+            "deskew", "xlsx")
     h = hashlib.sha256()
     for k in keys:
         h.update(f"{k}={opts.get(k)!r}|".encode("utf-8", "replace"))
@@ -221,6 +222,16 @@ def _fmt_size(n: int) -> str:
 # --------------------------------------------------------------------------- #
 # 任务
 # --------------------------------------------------------------------------- #
+def _edits_count(path: str) -> int:
+    """修订条数（段落改字 + 单元格改字）。读不出来就当 0，不能让列表卡住。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f) or {}
+        return len(d.get("paras") or {}) + len(d.get("cells") or {})
+    except Exception:
+        return 0
+
+
 class Job:
     """一次转换 = 一个任务。所有中间产物锁在 work/<id>/ 下。"""
 
@@ -234,6 +245,12 @@ class Job:
         self.docx = os.path.join(self.dir, "out.docx")
         self.md = os.path.join(self.dir, "out.md")
         self.base = os.path.join(self.dir, "base.json")
+        # 人工修订相关：blocks 是"印刷源"，edits 只存差异，out.ocr.docx 是首次修订前的备份
+        self.blocks = os.path.join(self.dir, "blocks.json")
+        self.edits = os.path.join(self.dir, "edits.json")
+        self.ocr_copy = os.path.join(self.dir, "out.ocr.docx")
+        self.changelog = os.path.join(self.dir, "修订记录.md")
+        self.xlsx = os.path.join(self.dir, "out.xlsx")
         self.report = os.path.join(self.dir, "自检报告.md")
         self.doubts = os.path.join(self.dir, "存疑清单.md")
         self.cond = threading.Condition()
@@ -290,6 +307,10 @@ class Job:
             "summary": self.summary,
             "has_docx": os.path.isfile(self.docx),
             "has_md": os.path.isfile(self.md),
+            "has_xlsx": os.path.isfile(self.xlsx),
+            "has_edits": os.path.isfile(self.edits),
+            "has_changelog": os.path.isfile(self.changelog),
+            "edits_count": _edits_count(self.edits),
             "format": (self.opts or {}).get("format") or "docx",
             "has_report": os.path.isfile(self.report),
             "has_doubts": os.path.isfile(self.doubts),
@@ -460,8 +481,8 @@ def run_job(job: Job):
         sig = _cache_signature(o)
         ck = f"{fh}-{sig}"
         cdir = os.path.join(RESULT_CACHE, ck)
-        cache_files = ("out.docx", "out.md", "base.json", "自检报告.md",
-                       "audit_summary.json", "存疑清单.md", "verify_summary.json")
+        cache_files = ("out.docx", "out.md", "base.json", "自检报告.md", "out.xlsx",
+                       "blocks.json", "audit_summary.json", "存疑清单.md", "verify_summary.json")
         # 核心件：交付件 + 底稿。md 任务的 docx 是自检载体，也必须齐。
         core = ("out.md", "out.docx", "base.json") if fmt == "md" else ("out.docx", "base.json")
         hit = bool(fh) and all(os.path.isfile(os.path.join(cdir, n)) for n in core)
@@ -488,7 +509,13 @@ def run_job(job: Job):
                "--format", fmt,
                "--dpi", str(int(o.get("dpi") or 300)),
                "--table-mode", o.get("table_mode") or "auto",
-               "--cache-dir", os.path.join(job.dir, "cache")]
+               "--cache-dir", os.path.join(job.dir, "cache"),
+               "--blocks-json", job.blocks]
+        if o.get("xlsx", True):
+            # 有表格才有文件；没表格时引擎只打一行日志，不算失败
+            cmd += ["--xlsx", job.xlsx]
+        if o.get("deskew", "auto") != "auto":
+            cmd += ["--deskew", str(o.get("deskew"))]
         if fmt == "md":
             # md 任务同时留一份 docx：自检脚本按 docx 结构逐块比对，
             # 同一遍 OCR 出两个文件，不为审计再跑一次识别。
@@ -676,7 +703,7 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 cur = qs.get("from", [self.headers.get("Last-Event-ID") or "0"])[0]
                 return self._sse(JOBS.get(m.group(1)), int(cur or 0))
-            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(docx|md|report|doubts|log)$", path)
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/(docx|md|xlsx|report|doubts|changelog|log)$", path)
             if m:
                 job = JOBS.get(m.group(1))
                 if not job:
@@ -687,10 +714,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._file(job.docx, stem + ".docx")
                 if kind == "md":
                     return self._file(job.md, stem + ".md")
+                if kind == "xlsx":
+                    return self._file(job.xlsx, stem + "_表格.xlsx")
                 if kind == "report":
                     return self._file(job.report, stem + "_自检报告.md")
                 if kind == "doubts":
                     return self._file(job.doubts, stem + "_存疑清单.md")
+                if kind == "changelog":
+                    return self._file(job.changelog, stem + "_修订记录.md")
                 return self._json({"ok": True, "logs": job.logs[-2000:]})
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/page/(\d+)$", path)
             if m:
@@ -701,6 +732,9 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/docx-blocks$", path)
             if m:
                 return self._docx_blocks(JOBS.get(m.group(1)))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/editable$", path)
+            if m:
+                return self._editable(JOBS.get(m.group(1)))
             return self._err("未找到", 404)
         except BrokenPipeError:
             return
@@ -759,6 +793,23 @@ class Handler(BaseHTTPRequestHandler):
                 job.save()
                 submit(job)
                 return self._json({"ok": True, "job": job.snapshot()})
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/edits$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                return self._save_edits(job, _read_json(self))
+            m = re.match(r"^/api/jobs/([0-9a-f]{8})/edits/reset$", path)
+            if m:
+                job = JOBS.get(m.group(1))
+                if not job:
+                    return self._err("任务不存在", 404)
+                if job.status in ("running", "queued"):
+                    return self._err("任务正在转换，等完成后再操作", 409)
+                err = self._reset_edits(job)
+                if err:
+                    return self._err(err, 400)
+                return self._json({"ok": True, "job": job.snapshot(), "count": 0})
             m = re.match(r"^/api/jobs/([0-9a-f]{8})/(cancel|open|retry)$", path)
             if m:
                 job = JOBS.get(m.group(1))
@@ -907,6 +958,21 @@ class Handler(BaseHTTPRequestHandler):
             return
 
     # -- 预览 -------------------------------------------------------- #
+    def _skew_of(self, job, page) -> float:
+        """该页 OCR 时用的纠偏角（度）。预览必须按同角度摆正，叠加层才对得上。"""
+        base = getattr(job, "_base_cache", None)
+        if base is None:
+            try:
+                with open(job.base, encoding="utf-8") as f:
+                    base = json.load(f)
+            except Exception:
+                return 0.0
+            job._base_cache = base
+        try:
+            return float((base.get("skews") or {}).get(str(page)) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def _preview(self, jid, page):
         job = JOBS.get(jid)
         if not job:
@@ -920,10 +986,34 @@ class Handler(BaseHTTPRequestHandler):
                     if page < 1 or page > doc.page_count:
                         return self._err("页码越界", 404)
                     pix = doc[page - 1].get_pixmap(dpi=110)
-                    pix.save(cache)
+                    ang = self._skew_of(job, page)
+                    if not ang or not self._save_rotated(pix, cache, ang):
+                        pix.save(cache)
             except Exception as e:
                 return self._err(f"渲染失败: {e}", 500)
         return self._file(cache)
+
+    @staticmethod
+    def _save_rotated(pix, out_png, angle: float) -> bool:
+        """把 pixmap 按 angle 度同尺寸摆正后存盘；依赖缺失则返回 False 走原图。"""
+        try:
+            import numpy as np
+            import cv2
+        except Exception:
+            return False
+        try:
+            import deskew
+            n = pix.n
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, n)
+            if n == 1:
+                arr = np.repeat(arr, 3, axis=2)
+            elif n == 4:
+                arr = arr[:, :, :3]
+            rot = deskew.rotate_keep_size(arr, angle)
+            cv2.imwrite(out_png, cv2.cvtColor(rot, cv2.COLOR_RGB2BGR))
+            return True
+        except Exception:
+            return False
 
     # -- 版面叠加（P1-2）：把底稿的行/表坐标喂给前端画 SVG ------------ #
     def _layout(self, job, page):
@@ -962,7 +1052,122 @@ class Handler(BaseHTTPRequestHandler):
                              "why": r.get("why", ""), "text": (r.get("text") or "")[:30]})
         return self._json({"ok": True, "w": cw, "h": ch,
                            "dpi": base.get("dpi") or 300,
+                           "skew": self._skew_of(job, page),
                            "lines": lines, "tables": tables, "deco": deco})
+
+    def _editable(self, job):
+        """成稿的可编辑视图：段落 + 表格单元格，带 blocks 下标供前端回填。"""
+        if not job:
+            return self._err("任务不存在", 404)
+        if not os.path.isfile(job.blocks):
+            return self._err("该任务没有 blocks.json（旧版任务），请重跑一次", 409)
+        try:
+            with open(job.blocks, encoding="utf-8") as f:
+                blocks = json.load(f)
+        except Exception as e:
+            return self._err(f"读取块序列失败: {e}", 500)
+        edits = {"paras": {}, "cells": {}}
+        try:
+            with open(job.edits, encoding="utf-8") as f:
+                edits = json.load(f) or edits
+        except Exception:
+            pass
+        out = []
+        for i, b in enumerate(blocks):
+            if b.get("kind") in ("para", "heading"):
+                out.append({"i": i, "kind": "h" if b.get("level") else "p",
+                            "text": b.get("text") or "", "level": b.get("level") or 0,
+                            "page": b.get("page") or 1,
+                            "edited": str(i) in (edits.get("paras") or {})})
+            elif b.get("kind") == "table":
+                out.append({"i": i, "kind": "table", "rows": b.get("rows") or [],
+                            "page": b.get("page") or 1, "text": ""})
+        return self._json({"ok": True, "blocks": out, "edits": edits,
+                           "count": _edits_count(job.edits),
+                           "ocr_copy": os.path.isfile(job.ocr_copy)})
+
+    def _rebuild(self, job, body) -> str:
+        """把 edits 落到成稿。返回错误串（空串=成功）。"""
+        paras = body.get("paras") or {}
+        cells = body.get("cells") or {}
+        # 只收"真的和原文不一样"的项，避免修订记录被空改动灌满
+        try:
+            with open(job.blocks, encoding="utf-8") as f:
+                base = json.load(f)
+        except Exception as e:
+            return f"读取块序列失败: {e}"
+        clean_p = {str(k): str(v) for k, v in paras.items()
+                   if str(k).isdigit() and int(k) < len(base)}
+        clean_c = {}
+        for k, v in cells.items():
+            parts = str(k).split(":")
+            if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                continue
+            bi, r, c = (int(x) for x in parts)
+            if bi >= len(base) or base[bi].get("kind") != "table":
+                continue
+            rows = base[bi].get("rows") or []
+            if r < len(rows) and c < len(rows[r]):
+                clean_c[str(k)] = str(v)
+        if not clean_p and not clean_c:
+            # 全清空 = 回退到 OCR 原稿
+            return self._reset_edits(job) or ""
+        # 首次修订前留 OCR 原稿：之后无论怎么改都能一键回到机器稿
+        if not os.path.isfile(job.ocr_copy) and os.path.isfile(job.docx):
+            try:
+                shutil.copy2(job.docx, job.ocr_copy)
+            except Exception as e:
+                return f"备份 OCR 原稿失败: {e}"
+        tmp = job.edits + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"paras": clean_p, "cells": clean_c}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, job.edits)
+        cmd = [_py(), os.path.join(SCRIPTS, "apply_edits.py"),
+               "--blocks", job.blocks, "--edits", job.edits,
+               "-o", job.docx, "--log", job.changelog]
+        if (job.opts or {}).get("format") == "md":
+            cmd += ["--md", job.md]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=180)
+        except Exception as e:
+            return f"重建失败: {e}"
+        if r.returncode != 0:
+            tail = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
+            return "重建失败: " + (tail[-1] if tail else f"退出码 {r.returncode}")
+        job.log((r.stdout or b"").decode("utf-8", "replace").strip())
+        return ""
+
+    def _save_edits(self, job, body):
+        if job.status in ("running", "queued"):
+            return self._err("任务正在转换，等完成后再改", 409)
+        err = self._rebuild(job, body)
+        if err:
+            return self._err(err, 400)
+        job.save()
+        return self._json({"ok": True, "job": job.snapshot(),
+                           "count": _edits_count(job.edits)})
+
+    def _reset_edits(self, job) -> str:
+        """清空修订：拿回 OCR 原稿，删掉修订记录。返回错误串。"""
+        try:
+            if os.path.isfile(job.ocr_copy):
+                shutil.copy2(job.ocr_copy, job.docx)
+            elif os.path.isfile(job.blocks):
+                # 没有备份（比如从没改过）就按 blocks 重印一遍，效果等价
+                subprocess.run([_py(), os.path.join(SCRIPTS, "apply_edits.py"),
+                                "--blocks", job.blocks, "-o", job.docx],
+                               capture_output=True, timeout=180)
+            if (job.opts or {}).get("format") == "md" and os.path.isfile(job.blocks):
+                subprocess.run([_py(), os.path.join(SCRIPTS, "apply_edits.py"),
+                                "--blocks", job.blocks, "-o", job.md],
+                               capture_output=True, timeout=180)
+            for p in (job.edits, job.changelog):
+                if os.path.isfile(p):
+                    os.remove(p)
+        except Exception as e:
+            return f"回退失败: {e}"
+        job.save()
+        return ""
 
     def _docx_blocks(self, job):
         if not job:

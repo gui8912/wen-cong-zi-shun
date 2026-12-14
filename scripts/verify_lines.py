@@ -34,6 +34,7 @@ if ENGINE_DIR and os.path.isdir(ENGINE_DIR) and ENGINE_DIR not in sys.path:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pdf_to_word import (build_ocr, _render, _as_list, _parse_page_range,
                          _detect_table_boxes, _drop_header_footer, Line)  # noqa: E402
+import deskew  # noqa: E402
 
 
 def _sim(a: str, b: str) -> float:
@@ -145,6 +146,12 @@ def main(argv=None):
         if idx not in verify_pages:
             continue
         img = _render(page, dpi=args.dpi)
+        # 主流程若给该页纠过偏，底稿坐标就是"摆正后"的，复核必须在同一坐标系里做。
+        # 实测 ±3° 内行序仍单调、表格框又几乎覆盖整页，差异未必显现；但坐标系
+        # 不一致本身就是隐患（更歪的页、更窄的表框、按框裁剪的比法都会露出来）。
+        skew = float((audit.get("skews") or {}).get(str(idx + 1)) or 0.0)
+        if skew:
+            img = deskew.rotate_keep_size(img, skew)
         ph, pw = img.shape[:2]
         # same table exclusion as main script (ruled + borderless, from底稿)
         table_boxes = list(audit_tables.get(idx, []))

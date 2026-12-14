@@ -57,7 +57,8 @@ D:\OCR\env\Scripts\python.exe        Python 3.12
 app\start.cmd                 双击即可，默认 http://127.0.0.1:9800/
 ```
 
-- 页面：拖入 PDF / 图片，或 **Ctrl+V 直接粘贴** → 选参数 → 看进度 → 看自检 → 下载成稿。三个页签（**自检结果 / 成稿预览（选 Markdown 时为 .md 原文） / 逐页对照**）+ 底部**常驻运行日志抽屉**（可折叠、自动滚动、翻看时不被打断；日志随 job.json 落盘，重启后历史任务仍能看到最近 200 行）。
+- 页面：拖入 PDF / 图片，或 **Ctrl+V 直接粘贴** → 选参数 → 看进度 → 看自检 → 下载成稿。三个页签（**自检结果 / 成稿预览（选 Markdown 时为 .md 原文；可「在线改字」） / 逐页对照**）+ 底部**常驻运行日志抽屉**（可折叠、自动滚动、翻看时不被打断；日志随 job.json 落盘，重启后历史任务仍能看到最近 200 行）。
+- **成稿在线改字**：成稿预览里点「在线改字」，段落与表格单元格直接改；保存后按 blocks.json 用同一套版式重印，出 `修订记录.md`（位置/原文/新文）；首次修订前留 `out.ocr.docx`，可一键撤销回机器稿。底稿 `base.json` 不动——它记的是 OCR 原始结论，人工修订是另一层事实。
 - **两种投喂方式**：拖入单个 PDF = 先填参数再点"开始转换"；**Ctrl+V 粘贴 = 直接入队开跑**（PDF 各自成任务；多张截图合成一个多页 PDF 成一个任务）。
 - **输出格式**：`Word .docx`（默认，定稿版式）或 `Markdown .md`（与 Word 同一套块顺序/标题层级/表格列）。选 Markdown 时同时留一份 docx 作自检载体，界面上标为"下载 Word（自检底稿）"。
 - **任务串行排队**（默认单 worker，`PDF2WORD_WORKERS` 可调）：粘贴一批文件不会同时起多个 OCR 进程把机器拖死；排队中可取消。
@@ -95,6 +96,9 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\pdf_to_word.py" "<输入.pdf>" -o
 - `--retry-low-score 0.90` / `--retry-dpi 400`：**页面级置信度回落**——某页超过 15% 的行低于阈值就单独用 400DPI 重跑该页，逐行取置信度高者；`0` 关闭
 - `--cache-dir DIR`：**页级缓存**，每页结果落盘，重跑同参数直接命中（改参数会换缓存指纹，不会误用旧结果）
 - `--fast-ocr`：改用 small 模型求快（不推荐，精度降）
+- `--deskew {auto,off,角度}`：歪斜纠偏，默认 `auto` 逐页估角。页面拍歪/扫描歪时开；`off` 复现未纠偏行为；给数字按该角度强制转（上限 ±6°）
+- `--xlsx <路径>`：把识别到的表格另存 xlsx，一张表一个 sheet（长编号保持文本，不会被 Excel 变成 4.5E+12）
+- `--blocks-json <路径>`：导出成稿块序列，供工作台「在线改字」按原版式重印
 
 > 已移除参数：`--use-text-layer`、`--min-text`（文字层路径彻底禁用）。旧命令里若还带着它们会直接报错——这是故意的。
 
@@ -281,13 +285,16 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/figure_detect.py`：复杂图形（流程图/示意图）检测——矢量绘图簇 + 嵌入图，原样截图插入 Word 对应位置；含"误判表格回退"与"公章不截图"两道保护
 - `scripts/stamp_rescue.py`：章压字局部提 DPI 重认接口（默认关闭）
 - `scripts/docx_style.py`：定稿版式口径（A4/四号宋体/固定 21 磅/标题三级/表内小四），生成即合规
+- `scripts/deskew.py`：歪斜纠偏（投影法估角 + 同尺寸旋转，四角填白；守门：墨迹过少/过多、收益 <2%、<0.3°、>6° 都不转）
 - `scripts/md_out.py`：Markdown 出口（与 Word 共用同一份 Block 列表：标题层级、GFM 表格转义、插图相对路径）
+- `scripts/xlsx_out.py`：表格导 xlsx（纯标准库写 OOXML；一张表一个 sheet、表头加粗、首行冻结、长编号强制文本）
+- `scripts/apply_edits.py`：按 blocks.json + edits.json 重印成稿并出修订记录（在线改字的后端）
 - `scripts/img_to_pdf.py`：粘贴的多张截图合成一个多页 PDF（每页尺寸按 300DPI 还原原始像素，不缩放）
 - `scripts/para_rules.py`：断行重排判据（禁行首标点、标题/落款保护、强弱终止标点、西文边界、跨页续段、不可见字符与中文夹空格清理）
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核
-- `tests/test_rules.py`：可复现的规则级回归（21 条断言，不跑 OCR）；改版式、断行或输出格式后先跑 `python tests\test_rules.py`
+- `tests/test_rules.py`：可复现的规则级回归（36 条断言，不跑 OCR）；改版式、断行、输出格式或纠偏参数后先跑 `python tests\test_rules.py`
 - `references/workflow.md`：算法、踩坑、借鉴来源与许可证、API 速查、实测结果
 
 高精度档：
