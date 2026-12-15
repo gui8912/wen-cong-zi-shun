@@ -711,6 +711,7 @@
     <span class="ed-dirty" id="edDirty"></span>
     <div class="ed-tools">
       <button class="btn ghost sm" id="edSolo" title="只看识别结果，关掉左栏（快捷键 \）">只看结果</button>
+      <button class="btn ghost sm" id="edCopy" title="按右栏当前文字复制全文（含未保存的改动）；表格按行、Tab 分隔，粘到现有文档即可">复制全文</button>
       <div class="popwrap">
         <button class="btn ghost sm" id="edMore">下载 ▾</button>
         <div class="pop" id="edPop"></div>
@@ -732,7 +733,7 @@
       <div class="ed-bar">
         <b>原文档</b>
         <span class="pg"><span id="pgNow">1</span> / <span id="pgAll">1</span></span>
-        <label class="chk"><input type="checkbox" id="ovChk" autocomplete="off"> 识别框</label>
+        <label class="chk"><input type="checkbox" id="ovChk" autocomplete="off" checked> 识别框</label>
         <div class="popwrap">
           <button class="ed-chip" id="qBadge" hidden title="这页扫描质量行不行">—</button>
           <div class="pop qual-pop" id="qPop"></div>
@@ -1085,7 +1086,7 @@ async function openJob(id) {
   S.cur = S.jobs.find((x) => x.id === id) || { id, filename: "…", status: "queued", progress: 0, pages: 0, opts: {} };
   S.blocks = null; S.byI = {}; S.dirty = 0; S.page = 1; S.ovOn = false; S.loaded = false;
   S.ovSel = new Set(); S.ovData = {}; S.ovMiss = []; S.lastField = null;
-  setOvOn(false);          // 进任务一律从"识别框关"开始，要框选再勾
+  setOvOn(true);           // 进任务默认把识别框开着：直接能圈、能拖、能重识别，不用先找开关
   $("#ovRes").hidden = true;
   $("#ovResList").innerHTML = "";
   S.issues = null;          // 换任务先清疑点，别让上一个任务的清单挂在新任务上
@@ -3308,6 +3309,63 @@ $("#ovResCopy").onclick = async () => {
   try { await navigator.clipboard.writeText(t.value); }
   catch (e) { document.execCommand("copy"); }
   toast("已复制 " + t.value.replace(/\n+$/, "").split("\n").length + " 行");
+};
+
+/* 复制全文：取右栏当前文字（含没点"保存修订"的改动），不要 Word 的样式和文件头。
+   表格按行拆、格之间用制表符——粘进现有文档还能保留列的位置。
+   DOM 是唯一来源：这样"看见什么就复制什么"，不会把保存过的旧稿当全文。 */
+function plainAllText() {
+  const paper = $("#paper");
+  if (!paper) return "";
+  const out = [];
+  paper.querySelectorAll(".blk").forEach((blk) => {
+    const tbl = blk.querySelector(".tblwrap");
+    if (tbl) {
+      tbl.querySelectorAll("tr").forEach((tr) => {
+        const cells = Array.from(tr.querySelectorAll("textarea.edc"))
+          .map((t) => (t.value || "").replace(/\r?\n/g, " "));
+        out.push(cells.join("\t"));
+      });
+      return;
+    }
+    const ta = blk.querySelector("textarea.edp");
+    if (ta) out.push(ta.value || "");
+  });
+  return out.join("\n").replace(/\n+$/, "");
+}
+
+/* 剪贴板两条路：现代 API 在主线程要用户手势；失败就退回临时 textarea。
+   退回时把焦点和光标位置还回去，别让人正打字打着打着光标丢了。 */
+async function copyPlainText(txt) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try { await navigator.clipboard.writeText(txt); return true; }
+    catch (e) { /* 落到下面的老办法 */ }
+  }
+  const old = document.activeElement;
+  const sel = old && old.selectionStart != null ? [old.selectionStart, old.selectionEnd] : null;
+  const t = document.createElement("textarea");
+  t.value = txt;
+  t.setAttribute("readonly", "");
+  t.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+  document.body.appendChild(t);
+  t.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  t.remove();
+  if (old && old.focus) {
+    old.focus();
+    if (sel) { try { old.setSelectionRange(sel[0], sel[1]); } catch (e) {} }
+  }
+  return ok;
+}
+
+$("#edCopy").onclick = async () => {
+  const txt = plainAllText();
+  if (!txt) { toast("右栏还没有文字可复制", true); return; }
+  const lines = txt.split("\n").length;
+  const ok = await copyPlainText(txt);
+  toast(ok ? "已复制全文 " + lines + " 行（含当前未保存的改动）"
+           : "复制失败：浏览器不让写剪贴板，请手动选中右栏文字", !ok);
 };
 $("#zoomSel").onchange = applyZoom;
 $("#paperSel").onchange = (e) => applyPaper(e.target.value, "", false);

@@ -834,24 +834,43 @@ class TestEditIndent(unittest.TestCase):
         self.assertIn("e.shiftKey || e.ctrlKey", html)
 
 
-class TestOverlayDefaultOff(unittest.TestCase):
-    """进任务时识别框必须是关的，而且开关只有一个入口。
+class TestOverlayDefaultOn(unittest.TestCase):
+    """进任务时识别框默认是开的（2026-12-15 按用户要求改），开关仍只有一个入口。
 
     复选框是浏览器会记状态的控件（刷新/回退会恢复勾选），
-    一旦它和 S.ovOn 各说各话，用户看到的就是"一进来框就是开着的"。
+    一旦它和 S.ovOn 各说各话，用户看到的就是"框状态和实际能不能圈对不上"。
     """
 
-    def test_single_switch_and_default_off(self):
+    def test_single_switch_and_default_on(self):
         with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
             html = f.read()
-        self.assertIn('id="ovChk" autocomplete="off"', html)
+        self.assertIn('id="ovChk" autocomplete="off" checked', html)
         self.assertIn("function setOvOn", html)
-        self.assertIn("setOvOn(false);", html)           # 进任务一律先关
+        self.assertIn("setOvOn(true);", html)            # 进任务一律先开
         self.assertIn("setOvOn(e.target.checked)", html)
-        self.assertIn("ovOn: false", html)               # 初始值也是关
         # 关掉时把叠加层、结果面板、已选框一起清干净，别留半截状态
         self.assertIn('s.classList.remove("act")', html)
         self.assertIn("S.ovMiss = [];", html)
+
+
+class TestCopyAllText(unittest.TestCase):
+    """复制全文：给要粘到现有文档的人，不要 Word 的文件头和样式。"""
+
+    def test_button_and_plain_text_extraction(self):
+        with open(os.path.join(ROOT, "app", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertIn('id="edCopy"', html)
+        self.assertIn("function plainAllText", html)
+        self.assertIn("function copyPlainText", html)
+        # 取的是右栏 DOM（当前文字，含未保存改动），不是重新向服务端要底稿
+        self.assertIn('paper.querySelectorAll(".blk")', html)
+        self.assertIn("textarea.edp", html)
+        self.assertIn('cells.join("\\t")', html)   # 表格按格用制表符分开
+        self.assertIn('out.join("\\n")', html)     # 块之间用换行，粘进去就是段落
+        self.assertIn("未保存的改动", html)        # 明说复制的是当下看到的
+        # 剪贴板失败要有后退路，还要把光标还给人家
+        self.assertIn('document.execCommand("copy")', html)
+        self.assertIn("setSelectionRange(sel[0], sel[1])", html)
 
 
 class TestClearJobs(unittest.TestCase):
