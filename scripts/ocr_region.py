@@ -44,6 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pdf_to_word import (CANON_DPI, Line, _as_list, _drop_header_footer, _render,
                          _xycut_columns, build_ocr, lines_to_paragraphs)  # noqa: E402
 import deskew  # noqa: E402
+import orient  # noqa: E402
 
 _OCR = None
 
@@ -172,8 +173,13 @@ def _covers_page(box, page_w, page_h) -> bool:
     return (box[2] - box[0]) >= pw * 0.6 and (box[3] - box[1]) >= ph * 0.6
 
 
-def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray", drop_boxes=None):
-    """识别若干框，返回 {ok, page, dpi, items:[...]}（坐标为 canonical 300dpi）。"""
+def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray", drop_boxes=None,
+        rot=0):
+    """识别若干框，返回 {ok, page, dpi, items:[...]}（坐标为 canonical 300dpi）。
+
+    rot 是主流程对该页做过的整页摆正角（90/180/270，见 orient.py），必须与 skew
+    同序合成：先顺时针转 rot，再按 skew 微调——和 OCR 时看到的像素保持同一坐标系。
+    """
     import fitz
 
     pdf = os.path.abspath(pdf)
@@ -187,6 +193,8 @@ def run(pdf, page, boxes, dpi=420, skew=0.0, pad=6.0, prep="gray", drop_boxes=No
         if page < 1 or page > doc.page_count:
             return {"ok": False, "error": f"页码越界 1..{doc.page_count}"}
         img = _render(doc[page - 1], dpi=dpi)
+    if rot:
+        img = orient.rotate_quarter(img, int(rot))
     if skew:
         img = deskew.rotate_keep_size(img, skew)
     ih, iw = img.shape[:2]
@@ -264,7 +272,7 @@ def serve():
                 out = run(req.get("pdf") or "", int(req.get("page") or 0),
                           req.get("boxes") or [], dpi=int(req.get("dpi") or 420),
                           skew=float(req.get("skew") or 0.0), pad=float(req.get("pad") or 6.0),
-                          prep=req.get("prep") or "gray",
+                          prep=req.get("prep") or "gray", rot=int(req.get("rot") or 0),
                           drop_boxes=req.get("drop_boxes") or None)
         except Exception as e:
             out = {"ok": False, "error": str(e)}
@@ -278,6 +286,7 @@ def main(argv=None):
     ap.add_argument("--boxes", default="", help="x0,y0,x1,y1[|x0,y0,...] in canonical 300dpi px")
     ap.add_argument("--dpi", type=int, default=420, help="render dpi for the crop (default 420)")
     ap.add_argument("--skew", type=float, default=0.0, help="deskew angle already applied to page")
+    ap.add_argument("--rot", type=int, default=0, help="page orientation applied (90/180/270 cw)")
     ap.add_argument("--pad", type=float, default=6.0, help="padding in canonical px")
     ap.add_argument("--prep", choices=["gray", "none"], default="gray")
     ap.add_argument("--out-json", default="")
@@ -292,7 +301,7 @@ def main(argv=None):
         print("ERROR: need PDF, --page and --boxes (or --serve)")
         return 2
     out = run(args.pdf, args.page, args.boxes, dpi=args.dpi, skew=args.skew,
-              pad=args.pad, prep=args.prep)
+              pad=args.pad, prep=args.prep, rot=args.rot)
     if not out.get("ok"):
         print(f"ERROR: {out.get('error')}")
         return 2

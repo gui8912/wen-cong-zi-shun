@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -26,6 +27,7 @@ import docx_style
 import md_out
 import layout_profile
 import numcheck
+import orient
 import page_quality
 import page_limits
 import para_rules
@@ -2366,6 +2368,359 @@ class TestPageLimits(unittest.TestCase):
         self.assertIn("S.limits = null;", html)
         # 文案必须点明"重扫没用"，否则人会去重扫一遍再来问为什么没变
         self.assertIn("重扫也没用", html)
+
+
+class TestOrient(unittest.TestCase):
+    """整页方向校正（判据借鉴 Snap2Excel-PP，阈值按本机 PP-OCRv6 实测重定）。
+
+    每条门控都要有正反对照：倒置/侧放的页要转，正立页零改动，竖排页不能当侧放页转掉，
+    证据不够时宁可不动——转错方向比不转更糟（把好好的页转成乱码）。
+    """
+
+    @staticmethod
+    def _fake_ocr(nh=0, nv=0):
+        """只回检测结果；同时模拟 RapidOCR 把 use_det/use_cls/use_rec 写回实例的行为。"""
+        boxes = []
+        for i in range(nh):
+            x = 20 + i * 55
+            boxes.append([[x, 20], [x + 48, 20], [x + 48, 40], [x, 40]])       # 横框 48x20
+        for i in range(nv):
+            x = 20 + i * 55
+            boxes.append([[x, 100], [x + 20, 100], [x + 20, 180], [x, 180]])   # 竖框 20x80
+        arr = np.array(boxes, dtype=np.float32).reshape(len(boxes), 4, 2)
+        sc = [0.9] * len(boxes)
+
+        class F:
+            use_det = use_cls = use_rec = True
+            calls = 0
+
+            def __call__(self, img, use_det=None, use_cls=None, use_rec=None, **kw):
+                F.calls += 1
+                if use_det is not None:
+                    self.use_det = use_det
+                if use_cls is not None:
+                    self.use_cls = use_cls
+                if use_rec is not None:
+                    self.use_rec = use_rec
+                return type("O", (), {"boxes": arr, "scores": sc})()
+
+        return F()
+
+    def _detect(self, fake, probe_map):
+        img = np.full((900, 700, 3), 255, np.uint8)
+        seen = []
+
+        def probe(ocr, im, bx, rot, w, h, **kw):
+            seen.append(rot)
+            return probe_map[rot]
+
+        with mock.patch.object(orient, "_probe", side_effect=probe):
+            rot, info = orient.detect(img, fake)
+        return rot, info, seen
+
+    def test_map_box_roundtrip_all_quarters(self):
+        for rot in (0, 90, 180, 270):
+            for box in ([1, 2, 5, 4], [0, 0, 3, 6]):
+                got = orient.unmap_box(orient.map_box(box, rot, 10, 6), rot, 10, 6)
+                self.assertEqual(got, [float(v) for v in box])
+
+    def test_rotate_quarter_is_clockwise_and_lossless(self):
+        img = np.arange(6 * 10 * 3, dtype=np.uint8).reshape(6, 10, 3)
+        r = orient.rotate_quarter(img, 90)
+        self.assertEqual(r.shape, (10, 6, 3))                 # 宽高交换
+        self.assertTrue(np.array_equal(r[0, 5], img[0, 0]))   # 左上角 -> 右上角（顺时针）
+        for rot in (90, 180, 270):
+            back = orient.rotate_quarter(orient.rotate_quarter(img, rot), 360 - rot)
+            self.assertTrue(np.array_equal(back, img))
+
+    def test_upright_page_is_left_alone_and_180_not_probed(self):
+        fake = self._fake_ocr(nh=10)
+        rot, info, seen = self._detect(fake, {0: 0.99, 180: 0.41})
+        self.assertEqual(rot, 0)
+        # base 已 0.99，候选不可能高出 0.12：不必再花一次试读去试 180
+        self.assertEqual(seen, [0])
+        # 探方向借的是共享引擎：三个开关必须原样还回去
+        self.assertEqual((fake.use_det, fake.use_cls, fake.use_rec), (True, True, True))
+
+    def test_upside_down_page_is_turned_180(self):
+        fake = self._fake_ocr(nh=10)
+        rot, info, seen = self._detect(fake, {0: 0.41, 180: 0.99})
+        self.assertEqual(rot, 180)
+        self.assertEqual(seen, [0, 180])
+
+    def test_sideways_page_picks_better_of_90_270(self):
+        rot, _, seen = self._detect(self._fake_ocr(nv=10), {0: 0.35, 90: 0.31, 270: 0.98})
+        self.assertEqual(rot, 270)
+        self.assertEqual(seen, [0, 90, 270])
+        rot2, _, _ = self._detect(self._fake_ocr(nv=10), {0: 0.30, 90: 0.97, 270: 0.28})
+        self.assertEqual(rot2, 90)
+
+    def test_vertical_text_page_is_not_rotated(self):
+        """竖排行文也是竖框，但转向之后读得更差——不能把竖排古籍当侧放页转掉。"""
+        rot, _, _ = self._detect(self._fake_ocr(nv=10), {0: 0.72, 90: 0.55, 270: 0.50})
+        self.assertEqual(rot, 0)
+
+    def test_weak_evidence_does_not_rotate(self):
+        """增益不到门槛（绝对 +0.12 / 相对 1.5 倍 / 候选至少 0.80）都不转。"""
+        rot, _, _ = self._detect(self._fake_ocr(nh=10), {0: 0.42, 180: 0.52})   # 只高 0.10
+        self.assertEqual(rot, 0)
+        rot, _, _ = self._detect(self._fake_ocr(nh=10), {0: 0.30, 180: 0.44})   # 1.47 倍
+        self.assertEqual(rot, 0)
+        rot, _, _ = self._detect(self._fake_ocr(nh=10), {0: 0.20, 180: 0.70})   # 候选不到 0.80
+        self.assertEqual(rot, 0)
+
+    def test_ambiguous_or_sparse_pages_are_not_judged(self):
+        # 一半横一半竖（图文混排/表格）：不判，连试读都不做
+        rot, _, seen = self._detect(self._fake_ocr(nh=5, nv=5), {0: 0.99, 180: 0.2})
+        self.assertEqual((rot, seen), (0, []))
+        # 框太少（空白页/纯图页）：不判
+        rot, _, seen = self._detect(self._fake_ocr(nh=3), {0: 0.99})
+        self.assertEqual((rot, seen), (0, []))
+
+    def test_mode_off_skips_engine(self):
+        fake = self._fake_ocr(nh=10)
+        img = np.full((900, 700, 3), 255, np.uint8)
+        rot, info = orient.detect(img, fake, mode="off")
+        self.assertEqual((rot, fake.calls), (0, 0))
+
+    def test_probe_reads_in_rotated_frame_and_restores_engine(self):
+        """试读要在"转过"的图里裁框：0° 裁出横条，90° 同一个框应变成竖条。"""
+        shapes = []
+
+        class R:
+            use_det = use_cls = use_rec = True
+
+            def __call__(self, img, use_det=None, use_cls=None, use_rec=None, **kw):
+                shapes.append(img.shape[:2])
+                if use_det is not None:
+                    self.use_det = use_det
+                if use_cls is not None:
+                    self.use_cls = use_cls
+                if use_rec is not None:
+                    self.use_rec = use_rec
+                return type("O", (), {"txts": ("ab",), "scores": (0.8,)})()
+
+        r = R()
+        img = np.full((100, 200, 3), 255, np.uint8)
+        boxes = [[10, 10, 110, 30]]            # 横框 100x20
+        self.assertAlmostEqual(orient._probe(r, img, boxes, 0, 200, 100), 0.8)
+        self.assertAlmostEqual(orient._probe(r, img, boxes, 90, 200, 100), 0.8)
+        self.assertGreater(shapes[0][1], shapes[0][0])    # 0° 裁出横条（宽 > 高）
+        self.assertGreater(shapes[1][0], shapes[1][1])    # 90° 框跟着转成竖条（高 > 宽）
+        self.assertEqual((r.use_det, r.use_cls, r.use_rec), (True, True, True))
+
+    def test_probe_counts_blank_recognition_as_zero(self):
+        class E:
+            use_det = use_cls = use_rec = True
+
+            def __call__(self, img, **kw):
+                return type("O", (), {"txts": ("",), "scores": (0.99,)})()
+
+        img = np.full((100, 200, 3), 255, np.uint8)
+        self.assertEqual(orient._probe(E(), img, [[10, 10, 110, 30]], 0, 200, 100), 0.0)
+
+    # ---------------------------------------------------------------- 接线
+    def test_cache_tag_and_page_cache_carry_orientation(self):
+        ns = type("A", (), dict(dpi=300, table_mode="auto", no_borderless=False,
+                                fast_ocr=False, retry_low_score=0.9,
+                                ocr_strategy="rapidocr", table_strategy="auto",
+                                deskew="auto", orient="auto"))()
+        t_auto = P._cache_tag(ns)
+        self.assertTrue(t_auto.startswith("v5-"))
+        self.assertIn("-orauto", t_auto)
+        ns.orient = "off"
+        self.assertNotEqual(t_auto, P._cache_tag(ns))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        P._save_page_cache(d, 0, "t", [line("第一行文字", 10, 20, 300, 60)], [],
+                           rot=90, skew=-1.5)
+        ls, ts, rot, skew = P._load_page_cache(d, 0, "t")
+        self.assertEqual((rot, round(skew, 2), ls[0].text), (90, -1.5, "第一行文字"))
+
+    def test_preprocess_forced_rot_rotates_and_skips_engine(self):
+        """retry 那一遍沿用首遍结论：forced_rot 给定就转图、且不再调引擎探方向。"""
+        import fitz
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = _scan_pdf(os.path.join(d, "o.pdf"), _blank())
+        with fitz.open(p) as doc:
+            page = doc[0]
+
+            class Boom:
+                def __call__(self, *a, **kw):
+                    raise AssertionError("forced_rot 不该再探方向")
+
+            img, ph, pw, regs, skew, rot = P._preprocess_page(
+                page, 0, False, 100, "off", ocr=Boom(), forced_rot=90)
+        self.assertEqual(rot, 90)
+        self.assertGreater(pw, ph)      # 原页竖版，顺时针转 90 后宽高交换
+
+    def test_service_rot_plumbing(self):
+        """预览/叠加层/框选/体检/能力边界都要按同一套 rots 摆正，不能各转各的。"""
+        import json
+        import server
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = _scan_pdf(os.path.join(d, "s.pdf"), _blank())
+        basep = os.path.join(d, "base.json")
+        with open(basep, "w", encoding="utf-8") as f:
+            json.dump({"rots": {"1": 90}, "skews": {"1": 0.0}, "lines": [], "tables": []}, f)
+        job = type("J", (), {"base": basep, "pdf_path": p, "dir": d, "_base_cache": None})()
+
+        h = server.Handler.__new__(server.Handler)
+        h._json = lambda obj, code=200: obj
+        h._err = lambda msg, code=400: {"ok": False, "error": msg, "code": code}
+        h._file = lambda path: path
+
+        # 叠加层：宽高必须跟着换，否则 SVG viewBox 和预览图对不上
+        out = server.Handler._layout(h, job, 1)
+        self.assertEqual(out["rot"], 90)
+        self.assertGreater(out["w"], out["h"])
+
+        # 预览：转过的页存成横版，且缓存名带 _r90（转换中请求过的未转旧图不会被复用）
+        server.JOBS["_t_rot"] = job
+        self.addCleanup(server.JOBS.pop, "_t_rot", None)
+        shot = server.Handler._preview(h, "_t_rot", 1)
+        self.assertTrue(shot.endswith("_r90.png"))
+        import cv2
+        im = cv2.imread(shot)
+        self.assertIsNotNone(im)
+        self.assertGreater(im.shape[1], im.shape[0])
+
+        # 框选重识别：请求里必须带上 rot，服务端才能先转再裁
+        called = {}
+        old = server._ocr_call
+        server._ocr_call = lambda req: called.update(req) or {"ok": True, "items": []}
+        self.addCleanup(setattr, server, "_ocr_call", old)
+        server.Handler._ocr_region(h, job, {"page": 1, "boxes": [[0, 0, 50, 20]]})
+        self.assertEqual(called.get("rot"), 90)
+
+        # 体检与能力边界：读 base.json 的 rots 跟着转，竖排误报不能挂在转过 90° 的页上
+        self.assertEqual(server._rot_map(job), {"1": 90})
+        q = page_quality.check_pdf(p, dpi=100, rots={"1": 90})
+        self.assertEqual(q["pages"][0].get("rot"), 90)
+        vp = _scan_pdf(os.path.join(d, "v.pdf"), _vert_text())
+        kinds = [k for row in page_limits.analyze(vp)["pages"] for k in row["kinds"]]
+        self.assertIn("vertical", kinds)
+        kinds2 = [k for row in page_limits.analyze(vp, rots={"1": 90})["pages"]
+                  for k in row["kinds"]]
+        self.assertNotIn("vertical", kinds2)
+
+
+class TestCrossPageTables(unittest.TestCase):
+    """跨页续表：续页的表头/页码清掉，合计行与真数据一行不能少。
+
+    判据借鉴 Snap2Excel-PP（pdf_merge.h），但每一条都按"宁可少合、不可错合"重写：
+    清行只在已经判定要合并的两张表之间做，清错了就是丢数据。
+    """
+
+    H, W = 3500.0, 2480.0
+    HDR = ["序号", "企业名称", "许可证号"]
+
+    def _tbl(self, page, rows, y0, y1=3300.0):
+        return P.Block(y0=y0, kind="table", rows=rows, page=page,
+                       x0=100.0, x1=2300.0, y1=y1)
+
+    def _merge(self, blocks):
+        return P._merge_cross_page_tables(blocks, self.H, self.W)
+
+    def test_noise_row_patterns(self):
+        for row in (["第 2 页 共 3 页"], ["第2页"], ["共 3 页 第 2 页"], ["2/3"],
+                    ["Page 2 of 3"], ["打印日期：2026-01-01"], ["验真码：AB12CD34"],
+                    ["第 2 页", "", ""]):
+            self.assertTrue(P._is_page_noise_row(row), row)
+        # 合计行像页脚，但是真数据；普通数据行更不能误伤
+        for row in (["合计", "100", ""], ["小计：50 元"], ["总计"], ["第 1 期", "甲"],
+                    ["1", "甲", "X"], ["3", "乙", "Y"], ["", "", ""]):
+            self.assertFalse(P._is_page_noise_row(row), row)
+
+    def test_repeated_header_dropped_and_rows_appended(self):
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0)
+        b = self._tbl(1, [self.HDR, ["2", "乙", "Y"]], 200.0)
+        out, n = self._merge([a, b])
+        self.assertEqual(n, 1)
+        self.assertEqual(len(out), 1)      # 续页那张表不能留在原位
+        self.assertEqual(out[0].rows, [self.HDR, ["1", "甲", "X"], ["2", "乙", "Y"]])
+        self.assertEqual(out[0].y1, 3300.0)
+
+    def test_repeated_header_may_span_two_rows(self):
+        """续页把表头重印两遍（或大标题+列名两行）：两行都是表头，要连跳到数据行。"""
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0)
+        b = self._tbl(1, [self.HDR, self.HDR, ["2", "乙", "Y"]], 200.0)
+        out, n = self._merge([a, b])
+        self.assertEqual(n, 1)
+        self.assertEqual(out[0].rows, [self.HDR, ["1", "甲", "X"], ["2", "乙", "Y"]])
+
+    def test_header_with_ocr_noise_still_matches_by_column(self):
+        """表头错一个字（OCR 噪声）仍算重复表头：逐列比 LCS 容 1 字，不要求整串相等。"""
+        noisy = ["序号", "企业名祢", "许可证号"]
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0)
+        b = self._tbl(1, [noisy, ["2", "乙", "Y"]], 200.0)
+        out, n = self._merge([a, b])
+        self.assertEqual(n, 1)
+        self.assertEqual(out[0].rows[-1], ["2", "乙", "Y"])
+        self.assertNotIn(noisy, out[0].rows)
+
+    def test_page_noise_rows_around_and_inside_continuation(self):
+        """续页首行的页码、尾行的打印信息都要清掉；真正的「合计」行必须留下。"""
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"], ["第 1 页 共 2 页"]], 100.0)
+        b = self._tbl(1, [["第 2 页 共 2 页"], self.HDR, ["2", "乙", "Y"],
+                          ["合计", "2", ""], ["打印日期：2026-01-01"]], 200.0)
+        out, n = self._merge([a, b])
+        self.assertEqual(n, 1)
+        self.assertEqual(out[0].rows,
+                         [self.HDR, ["1", "甲", "X"], ["2", "乙", "Y"], ["合计", "2", ""]])
+
+    def test_continuation_with_header_only_is_not_merged(self):
+        """续页只有一行重复表头、没有数据：没有可并的东西，不能把那张表吞掉。"""
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0)
+        b = self._tbl(1, [self.HDR], 200.0)
+        out, n = self._merge([a, b])
+        self.assertEqual((n, len(out)), (0, 2))
+
+    def test_unguarded_cases_do_not_merge(self):
+        """老判据一条都不能松：页不相邻 / 不贴页底页顶 / 列数不同，都不合。"""
+        a = self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0)
+        far = self._tbl(2, [self.HDR, ["2", "乙", "Y"]], 200.0)          # 隔了一页
+        mid = self._tbl(1, [self.HDR, ["2", "乙", "Y"]], 2000.0)         # 不贴页顶
+        wide = self._tbl(1, [["序号", "名称"], ["2", "乙"]], 200.0)       # 列数不同
+        for blk in (far, mid, wide):
+            out, n = self._merge([self._tbl(0, [self.HDR, ["1", "甲", "X"]], 100.0), blk])
+            self.assertEqual((n, len(out)), (0, 2))
+
+
+class TestImgToPdf(unittest.TestCase):
+    def test_image_exif_orientation_is_applied(self):
+        """手机竖拍的照片：像素横存 + EXIF=6，贴进 PDF 前必须摆正，否则页面朝向错一次。"""
+        import fitz
+        import img_to_pdf
+        from PIL import Image
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        src = os.path.join(d, "photo.jpg")
+        im = Image.new("RGB", (400, 200), (255, 255, 255))
+        ex = Image.Exif()
+        ex[0x0112] = 6
+        im.save(src, exif=ex, format="JPEG")
+        out = os.path.join(d, "o.pdf")
+        self.assertEqual(img_to_pdf.build(out, [src]), 0)
+        with fitz.open(out) as doc:
+            r = doc[0].rect
+        self.assertGreater(r.height, r.width)     # 摆正后是竖版
+
+    def test_image_without_exif_is_untouched(self):
+        import fitz
+        import img_to_pdf
+        from PIL import Image
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        src = os.path.join(d, "plain.png")
+        Image.new("RGB", (400, 200), (255, 255, 255)).save(src)
+        out = os.path.join(d, "o.pdf")
+        self.assertEqual(img_to_pdf.build(out, [src]), 0)
+        with fitz.open(out) as doc:
+            r = doc[0].rect
+        self.assertGreater(r.width, r.height)     # 没方向标记就按原样贴
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ except Exception:
     table_grid = None
 
 import deskew                            # 歪斜纠偏（纯 cv2，随流水线一起装）
+import orient                            # 整页方向校正（90/180/270，纯规则 + 调 OCR 试读）
 import xlsx_out                          # 表格导出 xlsx（纯标准库 zipfile）
 
 try:                                    # 复杂图形（流程图/示意图）：检测后截图插入
@@ -828,12 +829,41 @@ def _run_ocr(ocr, img, strategy="rapidocr"):
 
 
 # --------------------------------------------------------------------------- 三层流水线
-def _preprocess_page(page, idx, debug, render_dpi, deskew_mode: str = "auto"):
-    """层一：渲染 + 图像层预处理（歪斜纠偏、印章涂白）。返回 (img, ph, pw, stamp_regions, skew)。"""
+def _preprocess_page(page, idx, debug, render_dpi, deskew_mode: str = "auto",
+                     orient_mode: str = "auto", ocr=None, forced_rot=None):
+    """层一：渲染 + 图像层预处理（整页方向、歪斜纠偏、印章涂白）。
+
+    返回 (img, ph, pw, stamp_regions, skew, rot)。rot 为顺时针摆正角度（0/90/180/270），
+    转 90/270 时 ph/pw 已交换——后续所有坐标都在摆正后的图里量。
+    """
     img = _render(page, dpi=render_dpi)
+    rot = 0
+    orient_info: dict = {}
+    # 整页方向放在最前面：侧放/倒置的页先摆正，后面的纠偏、框线检测、表格裁剪
+    # 才是在"字是横的"这个前提上工作。retry 那一遍传 forced_rot 沿用首遍结论，
+    # 不重复探测（同一页方向不会因为换了 dpi 就变）。
+    if forced_rot is not None:
+        try:
+            rot = int(forced_rot) % 360
+            rot = rot if rot in (0, 90, 180, 270) else 0
+        except (TypeError, ValueError):
+            rot = 0
+    elif ocr is not None and orient_mode not in ("off", "0", "no", "none"):
+        try:
+            rot, orient_info = orient.detect(img, ocr, debug=debug, mode=orient_mode)
+            if rot:
+                print(f"[page {idx+1}] rotated {rot}deg to upright "
+                      f"(base={orient_info.get('base')} best={orient_info.get('r%d' % rot)})",
+                      flush=True)
+        except Exception as e:
+            # 方向判不了只是不转，不能把整页转换弄挂；留痕便于 --orient off 复现
+            print(f"[page {idx+1}] orient skipped: {e}")
+            rot = 0
+    if rot:
+        img = orient.rotate_quarter(img, rot)
     ph, pw = img.shape[:2]
     skew = 0.0
-    # 歪斜纠偏放在最前面：后面所有检测（表格框线、表格裁剪、文字行、底纹判定）
+    # 歪斜纠偏：后面所有检测（表格框线、表格裁剪、文字行、底纹判定）
     # 都假设文字是水平的，先摆正再检测，误差不会一路传下去。
     try:
         img, skew = deskew.maybe_deskew(img, deskew_mode)
@@ -857,7 +887,7 @@ def _preprocess_page(page, idx, debug, render_dpi, deskew_mode: str = "auto"):
         except Exception as e:
             if debug:
                 print(f"[page {idx+1}] stamp whiten failed: {e}")
-    return img, ph, pw, stamp_regions, skew
+    return img, ph, pw, stamp_regions, skew, rot
 
 
 def _filter_deco(raw_items, img, debug, idx):
@@ -939,12 +969,16 @@ def process_scan_page(page, idx: int, ocr, table_mode: str, full_pages: set,
                       render_dpi: int = CANON_DPI,
                       ocr_strategy: str = "rapidocr",
                       table_strategy: str = "auto",
-                      deskew_mode: str = "auto") -> Tuple[List[Line], List[Table]]:
+                      deskew_mode: str = "auto",
+                      orient_mode: str = "auto",
+                      forced_rot=None) -> Tuple[List[Line], List[Table]]:
     # 层一：渲染 + 图像预处理
-    img, ph, pw, stamp_regions, skew = _preprocess_page(
-        page, idx, debug, render_dpi, deskew_mode)
+    img, ph, pw, stamp_regions, skew, rot = _preprocess_page(
+        page, idx, debug, render_dpi, deskew_mode,
+        orient_mode=orient_mode, ocr=ocr, forced_rot=forced_rot)
     # 页级旁路信息（沿用 last_deco 的写法，避免改返回值结构影响所有调用方）
     process_scan_page.last_skew = skew
+    process_scan_page.last_rot = rot
     lines: List[Line] = []
     tables: List[Table] = []
     table_boxes: List[Tuple[int, int, int, int]] = []
@@ -1137,6 +1171,82 @@ def _rows_similar(a, b) -> float:
     return difflib.SequenceMatcher(None, ta, tb).ratio()
 
 
+# 页脚噪声行（借鉴 Snap2Excel-PP src/pdf_merge.h 的 isPageNoiseRow）：系统导出的表
+# 常把页码、打印信息塞进表格最后一行或续页第一行。只认明确的写法，拿不准就当数据行。
+_KEEP_ROW_RX = re.compile(r"合计|小计|总计|共计")
+_NOISE_ROW_RXS = [
+    re.compile(r"^第\s*\d{1,4}\s*页(\s*[/,，]?\s*共\s*\d{1,4}\s*页)?$"),
+    re.compile(r"^第\s*\d{1,4}\s*页\s*共\s*\d{1,4}\s*页$"),
+    re.compile(r"^共\s*\d{1,4}\s*页\s*第\s*\d{1,4}\s*页$"),
+    re.compile(r"^\d{1,4}\s*/\s*\d{1,4}$"),
+    re.compile(r"^page\s*\d{1,4}(\s*(of|/)\s*\d{1,4})?$", re.I),
+    re.compile(r"^(打印|导出|生成)(日期|时间)\s*[:：]"),
+    re.compile(r"^(验真码|防伪码|校验码)\s*[:：]?\s*[0-9A-Za-z\-]{6,}$"),
+]
+
+
+def _is_page_noise_row(row) -> bool:
+    """这一行是不是混进表格的页脚/页码（不是数据）。
+
+    「合计/小计/总计」永不动——它们看起来像页脚，其实是表的最后一行数据。
+    拿不准时当数据行：多留一行顶多是脏，删一行就是丢数据。
+    """
+    s = re.sub(r"\s+", " ", _cell_text(row)).strip()
+    if not s or _KEEP_ROW_RX.search(s):
+        return False
+    return any(rx.match(s) for rx in _NOISE_ROW_RXS)
+
+
+def _lcs_len(a: str, b: str) -> int:
+    """最长公共子序列长度（码点级）。OCR 噪声是零星一两字错，LCS 比整串相等耐噪。"""
+    if not a or not b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        cur = [0] * (len(b) + 1)
+        for j, cb in enumerate(b, 1):
+            if ca == cb:
+                cur[j] = prev[j - 1] + 1
+            else:
+                cur[j] = prev[j] if prev[j] >= cur[j - 1] else cur[j - 1]
+        prev = cur
+    return prev[-1]
+
+
+def _header_similar(a, b) -> float:
+    """两行作表头比对时的相似度：按列逐格比，取"对上的列占比"。
+
+    拼成一整串再比会把"哪一列对不上"糊掉：表头里重排/加列时整串相似度骤降，
+    逐格比则只扣掉真正对不上的那几列（对齐列阈值 0.72，容 1 字 OCR 噪声）。
+    """
+    na = [re.sub(r"\s+", "", str(c)) for c in a]
+    nb = [re.sub(r"\s+", "", str(c)) for c in b]
+    while na and not na[-1]:
+        na.pop()
+    while nb and not nb[-1]:
+        nb.pop()
+    if not na or not nb:
+        return 0.0
+    m = max(len(na), len(nb))
+    hit = 0
+    for ca, cb in zip(na, nb):
+        if not ca and not cb:
+            hit += 1
+        elif ca and cb and _lcs_len(ca, cb) >= 0.72 * max(len(ca), len(cb)):
+            hit += 1
+    return hit / float(m)
+
+
+def _is_repeated_header(head_rows, row) -> bool:
+    """row 是不是上一表表头的复现（续页重印表头）。表头最多算前两行。"""
+    for h in head_rows[:2]:
+        if _header_similar(h, row) >= 0.60 or _rows_similar(h, row) >= 0.72:
+            return True
+    return False
+
+
 def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float):
     """跨页表合并（P0-3）。
 
@@ -1144,8 +1254,13 @@ def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float):
     判据（全部成立才合并，宁可少合不可错合）：
       * 两个表块在阅读顺序里紧邻（中间没有任何正文块）；
       * 页面相邻，且上一表贴页底（底边 > 86% 页高）、下一表贴页顶（顶边 < 16% 页高）；
-      * 列数相同（>=2），左右边界偏差 < 5% 页宽；
-      * 下一页首行与上一页首行高度相似 → 视为重复表头，去掉。
+      * 列数相同（>=2），左右边界偏差 < 5% 页宽。
+    合并时对续页的行做三种清理（借鉴 Snap2Excel-PP src/pdf_merge.h）：
+      * 页脚噪声行（页码「第x页/共x页」「N/M」、打印日期/验真码）弃掉；
+        「合计/小计/总计」永不动——那看着像页脚，其实是表的最后一行数据；
+      * 重复表头：与上一表表头逐列比对（LCS 码点，容 1 字 OCR 噪声，>=60% 列对上），
+        最多往下连跳 3 行（多行表头：大标题一行 + 列名一行）；
+      * 上一表末尾粘着的噪声行也在合并前清掉，别让它夹在两页数据中间。
 
     返回 (合并后的块列表, 合并了几处)。注意：旧版只返回计数、丢掉新列表，
     导致续页那张表既"被并进去"又"还留在原位"，成稿里同一批平台名录出现两遍。
@@ -1169,11 +1284,26 @@ def _merge_cross_page_tables(blocks: List[Block], page_h: float, page_w: float):
                     break
                 if abs(b.x0 - nx.x0) > page_w * 0.05 or abs(b.x1 - nx.x1) > page_w * 0.05:
                     break
-                add = nx.rows
-                if _rows_similar(b.rows[0], nx.rows[0]) > 0.8:
-                    add = nx.rows[1:]
+                head = [r for r in b.rows if r]
+                rows = [list(r) for r in nx.rows]
+                # 续页头部：噪声行与重复表头（最多看前 4 行，连跳最多 3 行）
+                skip = 0
+                for k in range(min(4, len(rows))):
+                    if _is_page_noise_row(rows[k]) or (
+                            k < 3 and _is_repeated_header(head, rows[k])):
+                        skip = k + 1
+                    else:
+                        break
+                # 续页尾部：页脚噪声行（页码常被并进最后一行）
+                end = len(rows)
+                while end > skip and _is_page_noise_row(rows[end - 1]):
+                    end -= 1
+                add = rows[skip:end]
                 if not add:
                     break
+                # 上一表末尾粘着的噪声行：合并前清掉（至少留一行，不能把表清空）
+                while len(b.rows) > 1 and _is_page_noise_row(b.rows[-1]):
+                    b.rows.pop()
                 width = max(len(r) for r in b.rows)
                 for r in add:
                     r = list(r) + [""] * (width - len(r))
@@ -1239,23 +1369,27 @@ def _grade_headings(blocks: List[Block], med_h: float) -> int:
 
 # ----------------------------------------------------------------------------- page cache
 def _cache_tag(args) -> str:
-    # v4: 新增歪斜纠偏，纠偏开关会改变 OCR 结果，必须进 tag（v3 缓存不可复用）
-    return (f"v4-dpi{args.dpi}-{args.table_mode}-"
+    # v5: 新增整页方向校正（rot），方向开关与结果会改变 OCR 输出，必须进 tag（v4 缓存不可复用）
+    return (f"v5-dpi{args.dpi}-{args.table_mode}-"
             f"{'nobl' if args.no_borderless else 'bl'}-"
             f"{'small' if args.fast_ocr else 'medium'}-r{args.retry_low_score:g}-"
             f"o{getattr(args, 'ocr_strategy', 'rapidocr')}-t{getattr(args, 'table_strategy', 'auto')}-"
-            f"ds{getattr(args, 'deskew', 'auto')}")
+            f"ds{getattr(args, 'deskew', 'auto')}-or{getattr(args, 'orient', 'auto')}")
 
 
 def _cache_path(cache_dir: str, idx: int, tag: str) -> str:
     return os.path.join(cache_dir, f"p{idx:03d}-{tag}.json")
 
 
-def _save_page_cache(cache_dir: str, idx: int, tag: str, lines: List[Line], tables: List[Table]):
+def _save_page_cache(cache_dir: str, idx: int, tag: str, lines: List[Line], tables: List[Table],
+                     rot: int = 0, skew: float = 0.0):
     try:
         os.makedirs(cache_dir, exist_ok=True)
         payload = {
             "tag": tag,
+            # 摆正角度必须随行/表一起落盘：缓存命中的页不走预处理，
+            # 不带这两个数的话，底稿坐标是摆正后的、预览却按原页画，叠加层整体错位。
+            "rot": int(rot or 0), "skew": float(skew or 0.0),
             "lines": [{"t": l.text, "x0": l.x0, "y0": l.y0, "x1": l.x1, "y1": l.y1,
                        "s": l.score, "c": l.col, "rt": l.retried} for l in lines],
             "tables": [{"x0": t.x0, "x1": t.x1, "y0": t.y0, "y1": t.y1,
@@ -1282,7 +1416,7 @@ def _load_page_cache(cache_dir: str, idx: int, tag: str):
         tables = [Table(idx, t["y0"], t["y1"], t.get("rows") or [], t.get("src") or "",
                         x0=t.get("x0", 0.0), x1=t.get("x1", 0.0))
                   for t in d.get("tables", [])]
-        return lines, tables
+        return lines, tables, int(d.get("rot") or 0), float(d.get("skew") or 0.0)
     except Exception:
         return None
 
@@ -1675,6 +1809,9 @@ def main(argv=None):
     ap.add_argument("--deskew", default="auto",
                     help="skew correction: auto (default, estimate per page) | off | "
                          "an explicit angle in degrees (max 6)")
+    ap.add_argument("--orient", default="auto",
+                    help="whole-page orientation (90/180/270 sideways/upside-down pages): "
+                         "auto (default, detect + rotate upright) | off")
     ap.add_argument("--models-dir", default="",
                     help="PP-OCRv6 medium weights dir; default: PDF2WORD_MODELS_DIR / "
                          "models/PP-OCRv6 / RapidOCR's own PPOCRV6 medium weights")
@@ -1717,6 +1854,7 @@ def main(argv=None):
     all_tables: List[Table] = []
     deco_pages: dict = {}          # page idx -> 装饰层剔除统计
     skews: dict = {}               # page(1-based) -> 实际纠偏角度，0 不入表
+    rots: dict = {}                # page(1-based) -> 整页摆正角度（90/180/270），0 不入表
     heights = []
     widths = []
     t0 = time.time()
@@ -1729,7 +1867,11 @@ def main(argv=None):
         widths.append(page.rect.width)
         cached = _load_page_cache(cache_dir, idx, tag) if cache_dir else None
         if cached is not None:
-            ls, ts = cached
+            ls, ts, c_rot, c_skew = cached
+            if c_rot:
+                rots[idx + 1] = c_rot
+            if c_skew:
+                skews[idx + 1] = c_skew
             hit += 1
             print(f"[page {idx+1}/{total}] cached ({len(ls)} lines, {len(ts)} tables)", flush=True)
         else:
@@ -1738,10 +1880,13 @@ def main(argv=None):
                                        render_dpi=args.dpi,
                                        ocr_strategy=args.ocr_strategy,
                                        table_strategy=args.table_strategy,
-                                       deskew_mode=args.deskew)
+                                       deskew_mode=args.deskew,
+                                       orient_mode=args.orient)
             deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
             if getattr(process_scan_page, "last_skew", 0.0):
                 skews[idx + 1] = process_scan_page.last_skew
+            if getattr(process_scan_page, "last_rot", 0):
+                rots[idx + 1] = process_scan_page.last_rot
             # 页面级置信度回落：只有"多数行都糊"的页才值得付双倍代价重跑
             if args.retry_low_score > 0 and args.retry_dpi > args.dpi and ls:
                 low = [l for l in ls if l.score < args.retry_low_score]
@@ -1753,7 +1898,8 @@ def main(argv=None):
                                                  render_dpi=args.retry_dpi,
                                                  ocr_strategy=args.ocr_strategy,
                                                  table_strategy=args.table_strategy,
-                                                 deskew_mode=args.deskew)
+                                                 deskew_mode=args.deskew,
+                                                 forced_rot=rots.get(idx + 1, 0))
                     deco_pages[idx] = getattr(process_scan_page, "last_deco", {}) or {}
                     if getattr(process_scan_page, "last_skew", 0.0):
                         skews[idx + 1] = process_scan_page.last_skew
@@ -1765,7 +1911,8 @@ def main(argv=None):
                         print(f"[page {idx+1}] retry merged: {len(ls)} lines, "
                               f"{adopted} corrections", flush=True)
             if cache_dir:
-                _save_page_cache(cache_dir, idx, tag, ls, ts)
+                _save_page_cache(cache_dir, idx, tag, ls, ts,
+                                 rot=rots.get(idx + 1, 0), skew=skews.get(idx + 1, 0.0))
         all_lines.extend(ls)
         all_tables.extend(ts)
         # 无条件的页级进度行：CLI 与工作台都靠它算进度，必须 flush
@@ -1788,10 +1935,18 @@ def main(argv=None):
         for idx in range(total):
             pw = widths[idx] * scale_ref if idx < len(widths) else adj_h * 0.707
             ph = heights[idx] * scale_ref if idx < len(heights) else adj_h
+            page_rot = rots.get(idx + 1, 0)
             tboxes = [[t.x0, t.y0, t.x1, t.y1] for t in all_tables if t.page == idx]
             txt_lines = [{"text": l.text,
                           "box": [l.x0, l.y0, l.x1, l.y1]}
                          for l in all_lines if l.page == idx and not l.drop]
+            if page_rot:
+                # detect_figures 在本页"原始朝向"的坐标系里工作（矢量/位图坐标直接
+                # 来自 PDF），而本页 OCR 行已转到摆正后的坐标系：送进去前逆变换，
+                # 拿到的图形框再正变换回来，两边才对得上。
+                tboxes = [orient.unmap_box(b, page_rot, pw, ph) for b in tboxes]
+                for tl in txt_lines:
+                    tl["box"] = orient.unmap_box(tl["box"], page_rot, pw, ph)
             try:
                 figs = figure_detect.detect_figures(doc[idx], pw, ph, tboxes,
                                                     text_lines=txt_lines, debug=args.debug)
@@ -1801,16 +1956,23 @@ def main(argv=None):
                 figs = []
             for fi, fg in enumerate(figs):
                 box = fg["box"]
+                if page_rot:
+                    box = orient.map_box(box, page_rot, pw, ph)
                 area_frac = ((box[2] - box[0]) * (box[3] - box[1])) / max(1.0, pw * ph)
                 if area_frac < args.figure_min_area / 100.0:
                     continue
                 png = os.path.join(fig_dir, f"p{idx+1:03d}_f{fi+1}.png")
-                # 纠偏页必须从摆正后的整页图裁，否则截图是歪的、和图内文字对不上
+                # 摆正过的页（整页转向或纠偏）必须从摆正后的整页图裁，
+                # 否则截图是歪的/躺着的，和图内文字对不上
                 ang = skews.get(idx + 1, 0.0)
-                if ang:
+                if ang or page_rot:
                     if idx not in _fig_pages:
-                        _fig_pages[idx] = deskew.rotate_keep_size(
-                            _render(doc[idx], dpi=CANON_DPI), ang)
+                        pim = _render(doc[idx], dpi=CANON_DPI)
+                        if page_rot:
+                            pim = orient.rotate_quarter(pim, page_rot)
+                        if ang:
+                            pim = deskew.rotate_keep_size(pim, ang)
+                        _fig_pages[idx] = pim
                     ok = _crop_from_img(_fig_pages[idx], box, png)
                 else:
                     ok = _crop_figure(doc, idx, box, png)
@@ -1891,6 +2053,9 @@ def main(argv=None):
             # 歪斜纠偏：页码 -> 实际旋转角（度）。工作台逐页对照按同角度摆正预览图，
             # 保证叠加层坐标与 OCR 时看到的像素完全一致。
             "skews": {str(k): v for k, v in sorted(skews.items())},
+            # 整页方向：页码 -> 顺时针摆正角度（90/180/270，0 不入表）。
+            # 与 skews 叠加生效：先转 rot 再转 skew，预览/叠加层/框选重识别同序合成。
+            "rots": {str(k): v for k, v in sorted(rots.items())},
             # 复杂图形截图：页码 / box / 截图路径 / 来源，逐件留痕
             "figures": all_figures,
         }
@@ -1933,7 +2098,7 @@ def main(argv=None):
             print(f"OK(docx) -> {also}")
     print(f"OK -> {out}")
     print(f"format={args.format} pages={total} paragraphs={len(paras)} tables={len(all_tables)} "
-          f"figures={len(all_figures)} deskewed={len(skews)} "
+          f"figures={len(all_figures)} deskewed={len(skews)} rotated={len(rots)} "
           f"lines_dropped={sum(1 for l in all_lines if l.drop)} "
           f"headings={graded} merged_tables={merged_tables} cache_hits={hit} "
           f"elapsed={time.time()-t0:.1f}s")

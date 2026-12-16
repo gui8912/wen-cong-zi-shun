@@ -40,6 +40,7 @@ import cv2
 import numpy as np
 
 import deskew
+import orient
 
 # 嵌入图有效分辨率：低于 bad 就是"再怎么认也认不出小字"，重扫才有用
 DPI_BAD, DPI_WARN = 150, 200
@@ -351,7 +352,7 @@ def _page_dpi(doc, pno: int) -> tuple:
 
 
 def check_pdf(pdf_path: str, dpi: int = 200, pages: Optional[Sequence[int]] = None,
-              max_side: int = 2200) -> Dict:
+              max_side: int = 2200, rots: Optional[Dict[str, int]] = None) -> Dict:
     """逐页体检。pages 为 1-based 页号列表，缺省全查。
 
     渲染 dpi 默认 200：量物理条件够用（指标都按 pt/归一化口径），
@@ -360,6 +361,9 @@ def check_pdf(pdf_path: str, dpi: int = 200, pages: Optional[Sequence[int]] = No
     路径空/文件不在返回 {}，不返回"没有可体检的页面"这类空结论——
     `fitz.open(None)` 不报错，会给你一个 0 页空文档，一路走成"体检过了"。
     更糟的是调用方拿到这份空结论会把手上的好结论覆盖掉。
+
+    rots：主流程对该页做过的整页摆正角（base.json 的 rots，页号 -> 90/180/270）。
+    整页侧放的页必须先按同角度摆正再量，否则量到的是躺着的字（行高、边距全不对）。
     """
     if not pdf_path or not os.path.isfile(str(pdf_path)):
         return {}
@@ -389,11 +393,22 @@ def check_pdf(pdf_path: str, dpi: int = 200, pages: Optional[Sequence[int]] = No
                             "dpi_eff": dpi_eff, "vector": vector,
                             "reasons": ["渲染失败，没法量：%s" % e], "hints": []})
                 continue
+            rot = 0
+            try:
+                rot = int((rots or {}).get(str(pno)) or 0) % 360
+            except (TypeError, ValueError):
+                rot = 0
+            if rot in (90, 180, 270):
+                arr = orient.rotate_quarter(arr, rot)
+            else:
+                rot = 0
             m = measure(arr, dpi=use)
             g = grade(m, dpi_eff=dpi_eff, vector=vector)
             row = {"page": pno, "level": g["level"], "reasons": g["reasons"], "hints": g["hints"],
                    "size_pt": [round(dw, 1), round(dh, 1)],
                    "dpi_eff": dpi_eff, "vector": vector}
+            if rot:
+                row["rot"] = rot
             for k in ("ink", "contrast", "eta", "edge_w", "shadow", "edge_dark",
                       "noise", "dull", "line_pt", "skew", "bg"):
                 if k in m:

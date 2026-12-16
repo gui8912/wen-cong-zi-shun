@@ -273,7 +273,8 @@ def _formula_rows(paragraphs: Sequence[Dict]) -> Dict[int, List[str]]:
 # 汇总
 # --------------------------------------------------------------------------- #
 def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
-            pages: Optional[Sequence[int]] = None, dpi: float = 110) -> Dict:
+            pages: Optional[Sequence[int]] = None, dpi: float = 110,
+            rots: Optional[Dict[str, int]] = None) -> Dict:
     """逐页看这块认不认得了。
 
     打不开原 PDF 一律返回 {}，不返回"没发现问题"——"查不了"和"查过没问题"
@@ -282,6 +283,9 @@ def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
     注意 `fitz.open(None)` 不抛错，它开出一个 0 页的空文档——所以路径空/不存在
     必须在开文档之前挡掉，否则"原件不在"会一路走到 `pages: []`，
     长得和"查过没发现"一模一样。
+
+    rots：主流程对该页做过的整页摆正角（base.json 的 rots）。转过 90/180/270 的页
+    方向问题已经处理过，不能再按原页的空隙结构判成"竖排行文"——那会误导成重扫也没用。
     """
     if not pdf_path or not os.path.isfile(str(pdf_path)):
         return {}
@@ -318,18 +322,23 @@ def analyze(pdf_path: str, paragraphs: Optional[Sequence[Dict]] = None,
                              % (blk["pt"][0], blk["pt"][1], blk["area"] * 100, blk["chars"]))
                 why["imgtext"] = blk
                 break
-            vt = _vertical_from_text(page)
-            if vt is None:
-                vs = _vertical_from_image(page, dpi=dpi)
-                if vs and vs.get("vertical"):
+            try:
+                rot = int((rots or {}).get(str(pno)) or 0) % 360
+            except (TypeError, ValueError):
+                rot = 0
+            if rot not in (90, 180, 270):
+                vt = _vertical_from_text(page)
+                if vt is None:
+                    vs = _vertical_from_image(page, dpi=dpi)
+                    if vs and vs.get("vertical"):
+                        kinds.append("vertical")
+                        notes.append("图像页的列间空隙 %.0f%% 而行间只有 %.0f%%，是竖排行文"
+                                     % (vs["col_gap"] * 100, vs["row_gap"] * 100))
+                        why["vertical"] = vs
+                elif vt.get("vertical"):
                     kinds.append("vertical")
-                    notes.append("图像页的列间空隙 %.0f%% 而行间只有 %.0f%%，是竖排行文"
-                                 % (vs["col_gap"] * 100, vs["row_gap"] * 100))
-                    why["vertical"] = vs
-            elif vt.get("vertical"):
-                kinds.append("vertical")
-                notes.append("文本层有 %.0f%% 的字是竖排方向" % (vt["vert_ratio"] * 100))
-                why["vertical"] = vt
+                    notes.append("文本层有 %.0f%% 的字是竖排方向" % (vt["vert_ratio"] * 100))
+                    why["vertical"] = vt
             if f_rows.get(pno):
                 kinds.append("formula")
                 ex = f_rows[pno]

@@ -99,7 +99,7 @@ app\start.cmd                 双击即可，默认 http://127.0.0.1:9800/
 D:\OCR\env\Scripts\python.exe "<skill>\scripts\pdf_to_word.py" "<输入.pdf>" -o "<输出.docx>" --audit-json "<底稿.json>" --debug
 ```
 
-脚本内部：每页 300DPI 渲染 → PP-OCRv6 **medium** 逐页 OCR（**不读文字层**）→ 有线表投影检测 + rapid_table 还原 → **无线表几何重建**（gap/列对齐判据 + 多候选网格打分）→ **竖分隔线切栏**（无竖线时自动降级到 **XY-Cut 空白切栏**）→ 去页眉页码（**大字号标题改为顶置保留**）→ 行聚段（水平交集 + 行距双指标）→ **标题分级（H1–H4，进 Word 大纲）** → **跨页表合并** → 按 (页, 栏, 顶置, y) 排序 → python-docx 出 Word。同时把每行文本/置信度/坐标/是否丢弃落到底稿 JSON，供校验用。
+脚本内部：每页 300DPI 渲染 → **整页方向校正**（`--orient`，侧放 90/270°、倒置 180° 先摆正）→ PP-OCRv6 **medium** 逐页 OCR（**不读文字层**）→ 有线表投影检测 + rapid_table 还原 → **无线表几何重建**（gap/列对齐判据 + 多候选网格打分）→ **竖分隔线切栏**（无竖线时自动降级到 **XY-Cut 空白切栏**）→ 去页眉页码（**大字号标题改为顶置保留**）→ 行聚段（水平交集 + 行距双指标）→ **标题分级（H1–H4，进 Word 大纲）** → **跨页表合并** → 按 (页, 栏, 顶置, y) 排序 → python-docx 出 Word。同时把每行文本/置信度/坐标/是否丢弃落到底稿 JSON，供校验用。
 
 可选参数：
 - `--format {docx,md}`：输出格式，默认 `docx`。`md` 写 GitHub 风格 Markdown（标题 `#`~`####`、GFM 表格、插图相对路径），块顺序与 Word 完全一致
@@ -112,6 +112,7 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\pdf_to_word.py" "<输入.pdf>" -o
 - `--cache-dir DIR`：**页级缓存**，每页结果落盘，重跑同参数直接命中（改参数会换缓存指纹，不会误用旧结果）
 - `--fast-ocr`：改用 small 模型求快（不推荐，精度降）
 - `--deskew {auto,off,角度}`：歪斜纠偏，默认 `auto` 逐页估角。页面拍歪/扫描歪时开；`off` 复现未纠偏行为；给数字按该角度强制转（上限 ±6°）
+- `--orient {auto,off}`：整页方向校正，默认 `auto`。整页侧放（90/270°）或倒置（180°）的页先摆正再识别：只跑检测看框方向 → 候选方向各裁 6 框试读 → 要高出基线 0.12、达 1.5 倍且 ≥0.80 才转；正立页零改动。开销每页约 +0.5~1.4s；`off` 复现旧行为
 - `--xlsx <路径>`：把识别到的表格另存 xlsx，一张表一个 sheet（长编号保持文本，不会被 Excel 变成 4.5E+12）
 - `--blocks-json <路径>`：导出成稿块序列，供工作台「在线改字」按原版式重印
 
@@ -301,6 +302,7 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/stamp_rescue.py`：章压字局部提 DPI 重认接口（默认关闭）
 - `scripts/docx_style.py`：定稿版式口径（A4/四号宋体/固定 21 磅/标题三级/表内小四），生成即合规
 - `scripts/deskew.py`：歪斜纠偏（投影法估角 + 同尺寸旋转，四角填白；守门：墨迹过少/过多、收益 <2%、<0.3°、>6° 都不转）
+- `scripts/orient.py`：整页方向校正（0/90/180/270）：检测框长宽比分方向 + 裁框试读比置信度 + 多重增益门槛；`rotate_quarter`/`map_box`/`unmap_box` 负责坐标换算；`_call` 调用前后还原引擎开关（RapidOCR 会把 use_det/use_rec 写回实例）
 - `scripts/md_out.py`：Markdown 出口（与 Word 共用同一份 Block 列表：标题层级、GFM 表格转义、插图相对路径）
 - `scripts/xlsx_out.py`：表格导 xlsx（纯标准库写 OOXML；一张表一个 sheet、表头加粗、首行冻结、长编号强制文本）
 - `scripts/apply_edits.py`：按 blocks.json + edits.json 重印成稿并出修订记录（在线改字的后端）
@@ -310,7 +312,7 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 - `scripts/borderless_table.py`：无线表重建（多候选网格 + 五项打分；移植自 marker，Apache-2.0）
 - `scripts/audit.py`：交付前自检 + 隐藏文字/注入安全扫描
 - `scripts/verify_lines.py`：复杂页逐行交叉复核
-- `tests/test_rules.py`：可复现的规则级回归（166 条断言，不跑 OCR）；改版式、断行、输出格式或纠偏参数后先跑 `python tests\test_rules.py`
+- `tests/test_rules.py`：可复现的规则级回归（189 条断言，不跑 OCR）；改版式、断行、输出格式或纠偏参数后先跑 `python tests\test_rules.py`
 - `references/workflow.md`：算法、踩坑、借鉴来源与许可证、API 速查、实测结果
 
 高精度档：
@@ -329,5 +331,6 @@ D:\OCR\env\Scripts\python.exe "<skill>\scripts\build_from_content.py" "<content.
 | 页眉"移到页顶而非删除"策略 | marker `marker/processors/page_header.py` | Apache-2.0 | 改为分级：真页眉删、大字号标题顶置 |
 | 竖分隔线切栏思路 | [docling](https://github.com/docling-project/docling) `models/postprocessing/reading_order_rb.py`（© IBM） | MIT | 只取"近满页高竖线"这一确定性子集，未移植 1363 行图论排序 |
 | 隐藏文字层 / 提示注入标记 | [jztan/pdf-mcp](https://github.com/jztan/pdf-mcp) | MIT | 落进 `audit.py`，改为本地 PyMuPDF 实现 |
+| 整页方向判定门控 / 续页表清理（规则口径借鉴，未复制代码） | [x500x/Snap2Excel-PP](https://github.com/x500x/Snap2Excel-PP) `src/orientation.h` / `src/pdf_merge.h`（© x500x） | Apache-2.0 | `scripts/orient.py`、`pdf_to_word.py::_merge_cross_page_tables`：阈值按本机 PP-OCRv6 实测重定（检测分判不了 180，改试读比置信度），用 Python 重写 |
 
 **本项目以 MIT 许可开源**（仓库 `gui8912/wen-cong-zi-shun`），与以上许可无冲突；分发时须保留上述版权与许可声明，并附 Apache-2.0 许可全文。

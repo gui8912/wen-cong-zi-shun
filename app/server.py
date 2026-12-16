@@ -749,6 +749,28 @@ def _verify_pages(base_json: str, limit: int = 12) -> str:
     return ",".join(str(p) for p in pages)
 
 
+def _rot_map(job) -> dict:
+    """该任务的整页摆正表（base.json 的 rots：页号 -> 90/180/270）。
+
+    体检和能力边界都在主流程之后独立渲染原页来量；转过 90° 的页如果不跟着转，
+    "竖排行文""行高"这些量出来的都是躺着的字，结论会误报。读不到底稿就当没转过。
+    """
+    base = getattr(job, "base", "")
+    if not base or not os.path.isfile(base):
+        return {}
+    try:
+        with open(base, encoding="utf-8") as f:
+            d = json.load(f)
+        out = {}
+        for k, v in (d.get("rots") or {}).items():
+            rot = int(v) % 360
+            if rot in (90, 180, 270):
+                out[str(k)] = rot
+        return out
+    except Exception:
+        return {}
+
+
 def _quality_check(job, pages=None) -> dict:
     """扫描质量体检并落盘。pages 给定时只重算那几页，其余沿用旧结论。
 
@@ -761,7 +783,7 @@ def _quality_check(job, pages=None) -> dict:
         job.log(f"WARN: 体检模块不可用（{e}），跳过")
         return {}
     try:
-        res = page_quality.check_pdf(job.pdf_path, dpi=200, pages=pages)
+        res = page_quality.check_pdf(job.pdf_path, dpi=200, pages=pages, rots=_rot_map(job))
     except Exception as e:
         job.log(f"WARN: 体检失败（{e}），跳过")
         return {}
@@ -811,7 +833,7 @@ def _limits_check(job) -> dict:
         return {}
     try:
         paras = page_limits.load_paragraphs(job.dir)
-        res = page_limits.analyze(job.pdf_path, paragraphs=paras)
+        res = page_limits.analyze(job.pdf_path, paragraphs=paras, rots=_rot_map(job))
     except Exception as e:
         job.log(f"WARN: 能力边界检查失败（{e}），跳过")
         return {}
@@ -1577,6 +1599,22 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return 0.0
 
+    def _rot_of(self, job, page) -> int:
+        """该页 OCR 时的整页摆正角（90/180/270，顺时针）。预览/叠加层/框选都要同序合成。"""
+        base = getattr(job, "_base_cache", None)
+        if base is None:
+            try:
+                with open(job.base, encoding="utf-8") as f:
+                    base = json.load(f)
+            except Exception:
+                return 0
+            job._base_cache = base
+        try:
+            rot = int((base.get("rots") or {}).get(str(page)) or 0) % 360
+        except (TypeError, ValueError):
+            return 0
+        return rot if rot in (90, 180, 270) else 0
+
     def _drop_boxes_of(self, job, page) -> list:
         """底稿里被判成页眉/页脚的行框（canonical）。
 
@@ -1609,9 +1647,13 @@ class Handler(BaseHTTPRequestHandler):
         if not job:
             return self._err("任务不存在", 404)
         # 左栏是对照用的主视图，要经得起放大看小字：132dpi（A4 约 1090×1540）。
-        # 缓存名带 dpi，改清晰度不会拿到旧的低清图。
+        # 缓存名带 dpi 与整页摆正角：改清晰度、或转换完成后才知道该页要转 90°，
+        # 都不会拿到旧图（转换进行中请求过预览时，rot 还是 0）。
         dpi = 132
-        cache = os.path.join(job.dir, "pages", f"p{page:03d}@{dpi}.png")
+        rot = self._rot_of(job, page)
+        ang = self._skew_of(job, page)
+        suffix = f"_r{rot}" if rot else ""
+        cache = os.path.join(job.dir, "pages", f"p{page:03d}@{dpi}{suffix}.png")
         if not os.path.isfile(cache):
             os.makedirs(os.path.dirname(cache), exist_ok=True)
             try:
@@ -1620,16 +1662,16 @@ class Handler(BaseHTTPRequestHandler):
                     if page < 1 or page > doc.page_count:
                         return self._err("页码越界", 404)
                     pix = doc[page - 1].get_pixmap(dpi=dpi)
-                    ang = self._skew_of(job, page)
-                    if not ang or not self._save_rotated(pix, cache, ang):
+                    if not ((rot or ang) and self._save_rotated(pix, cache, ang, rot)):
                         pix.save(cache)
             except Exception as e:
                 return self._err(f"渲染失败: {e}", 500)
         return self._file(cache)
 
     @staticmethod
-    def _save_rotated(pix, out_png, angle: float) -> bool:
-        """把 pixmap 按 angle 度同尺寸摆正后存盘；依赖缺失则返回 False 走原图。"""
+    def _save_rotated(pix, out_png, angle: float, rot: int = 0) -> bool:
+        """按 rot（顺时针 90/180/270）再 angle（微斜）把 pixmap 摆正后存盘；
+        依赖缺失则返回 False 走原图。顺序必须与 OCR 时一致：先整页转、再微调。"""
         try:
             import numpy as np
             import cv2
@@ -1637,14 +1679,18 @@ class Handler(BaseHTTPRequestHandler):
             return False
         try:
             import deskew
+            import orient
             n = pix.n
             arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, n)
             if n == 1:
                 arr = np.repeat(arr, 3, axis=2)
             elif n == 4:
                 arr = arr[:, :, :3]
-            rot = deskew.rotate_keep_size(arr, angle)
-            cv2.imwrite(out_png, cv2.cvtColor(rot, cv2.COLOR_RGB2BGR))
+            if rot:
+                arr = orient.rotate_quarter(arr, rot)
+            if angle:
+                arr = deskew.rotate_keep_size(arr, angle)
+            cv2.imwrite(out_png, cv2.cvtColor(np.ascontiguousarray(arr), cv2.COLOR_RGB2BGR))
             return True
         except Exception:
             return False
@@ -1732,6 +1778,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(f"读取页面失败: {e}", 500)
         # 坐标统一在 canonical 300dpi 像素空间里（与底稿 box 同一套）
         cw, ch = r.width / 72.0 * 300.0, r.height / 72.0 * 300.0
+        rot = self._rot_of(job, page)
+        if rot in (90, 270):
+            # 整页摆正后宽高互换：叠加层的 viewBox 必须跟着换，否则整张图错位
+            cw, ch = ch, cw
         lines = [{"box": l.get("box"), "dropped": bool(l.get("dropped")),
                   "score": l.get("score"), "text": (l.get("text") or "")[:40]}
                  for l in (base.get("lines") or []) if int(l.get("page") or 0) == page]
@@ -1748,6 +1798,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "w": cw, "h": ch,
                            "dpi": base.get("dpi") or 300,
                            "skew": self._skew_of(job, page),
+                           "rot": rot,
                            "lines": lines, "tables": tables, "deco": deco})
 
     # -- 区域重识别（P1-3）：框选一块，只识别框内 ---------------------- #
@@ -1777,7 +1828,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._err("没有有效的识别框", 400)
         req = {"pdf": job.pdf_path, "page": page,
                "dpi": int(body.get("dpi") or 420),
-               "skew": self._skew_of(job, page), "boxes": clean,
+               "skew": self._skew_of(job, page), "rot": self._rot_of(job, page),
+               "boxes": clean,
                "drop_boxes": self._drop_boxes_of(job, page)}
         try:
             r = _ocr_call(req)
